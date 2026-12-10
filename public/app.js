@@ -10,11 +10,16 @@
   const clone = (value) => JSON.parse(JSON.stringify(value));
   const escapeHTML = (value = '') => String(value).replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
   const safeImage = (src = '') => {
-    if (/^(data:image\/[a-zA-Z0-9.+-]+;base64,|blob:|\/|assets\/)/.test(src)) return escapeHTML(src.startsWith('assets/') ? `/${src}` : src);
+    const value = String(src || '');
+    if (/^(data:image\/[a-zA-Z0-9.+-]+;base64,|blob:)/.test(value)) return escapeHTML(value);
+    if (/^\/?assets\//.test(value)) return escapeHTML(value.replace(/^\/+/, ''));
     return '';
   };
+  const getStored = (key) => {
+    try { return localStorage.getItem(key); } catch { return null; }
+  };
   const loadJSON = (key, fallback) => {
-    try { const value = localStorage.getItem(key); return value ? JSON.parse(value) : fallback; }
+    try { const value = getStored(key); return value ? JSON.parse(value) : fallback; }
     catch { return fallback; }
   };
   const saveJSON = (key, value) => {
@@ -53,7 +58,7 @@
     { id: 'bi2', title: 'Мой рок-н-ролл', artist: 'Би-2', duration: 258, year: '2001', hue: '128deg' },
     { id: 'snipers', title: '31-я весна', artist: 'Ночные Снайперы', duration: 242, year: '2002', hue: '308deg' },
     { id: 'mich', title: 'Зима в сердце', artist: 'Моя Мишель', duration: 205, year: '2016', hue: '190deg' }
-  ].map((track) => ({ ...track, cover: '/assets/music-cover.svg' }));
+  ].map((track) => ({ ...track, cover: 'assets/music-cover.svg' }));
   const trackById = (id) => TRACKS.find((track) => track.id === id) || TRACKS[0];
   const personById = (id) => id === 'me' ? ME : people.find((person) => person.id === id) || people[0];
 
@@ -87,9 +92,9 @@
   let requests = storedRequests === null ? defaultRequests : storedRequests;
 
   const DEFAULT_POSTS = [
-    { id: 'post-vika', authorId: 'vika', time: '12 минут назад', text: 'Поймала тот самый мягкий вечерний свет. Иногда лучший план — просто идти без маршрута и замечать, как красиво вокруг ✨', image: '/assets/city-evening.svg', likes: 18, liked: false, comments: [{ authorId: 'katya', text: 'Очень атмосферно! 💛' }, { authorId: 'alex', text: 'Знакомый поворот у набережной?' }] },
-    { id: 'post-katya', authorId: 'katya', time: '1 час назад', text: 'Устроили маленький воскресный завтрак без повода. Такие встречи хочется повторять чаще ☕', image: '/assets/cafe-window.svg', likes: 12, liked: false, comments: [{ authorId: 'vika', text: 'Красота и уют!' }] },
-    { id: 'post-alex', authorId: 'alex', time: 'Вчера', text: 'Нашёл тихое место у воды — сохранить координаты для следующей прогулки? Там особенно хорошо на закате.', image: '/assets/lake-sunset.svg', likes: 24, liked: false, comments: [{ authorId: 'me', text: 'Обязательно! Уже собираю компанию 🙂' }] },
+    { id: 'post-vika', authorId: 'vika', time: '12 минут назад', text: 'Поймала тот самый мягкий вечерний свет. Иногда лучший план — просто идти без маршрута и замечать, как красиво вокруг ✨', image: 'assets/city-evening.svg', likes: 18, liked: false, comments: [{ authorId: 'katya', text: 'Очень атмосферно! 💛' }, { authorId: 'alex', text: 'Знакомый поворот у набережной?' }] },
+    { id: 'post-katya', authorId: 'katya', time: '1 час назад', text: 'Устроили маленький воскресный завтрак без повода. Такие встречи хочется повторять чаще ☕', image: 'assets/cafe-window.svg', likes: 12, liked: false, comments: [{ authorId: 'vika', text: 'Красота и уют!' }] },
+    { id: 'post-alex', authorId: 'alex', time: 'Вчера', text: 'Нашёл тихое место у воды — сохранить координаты для следующей прогулки? Там особенно хорошо на закате.', image: 'assets/lake-sunset.svg', likes: 24, liked: false, comments: [{ authorId: 'me', text: 'Обязательно! Уже собираю компанию 🙂' }] },
     { id: 'post-sergey', authorId: 'sergey', time: 'Вчера', text: 'Делюсь плейлистом для дороги домой. Проверено: вечерний город сразу становится чуть добрее.', trackId: 'zemfira', likes: 9, liked: false, comments: [] }
   ];
   const loadedPosts = loadJSON(LS.posts, null);
@@ -102,9 +107,9 @@
   const savedSettings = loadJSON(LS.settings, {});
 
   const clipCatalog = [
-    { id: 'clip-lake', title: 'Тихий вечер у воды', caption: 'Вышли за кофе и нашли это место. Оставлю здесь, чтобы не забыть 🌅', authorId: 'vika', src: '/assets/clip-lake.svg', tags: ['#вечер', '#рядом'], likes: 128, comments: [{ authorId: 'katya', text: 'Как красиво! Сохранила 💛' }, { authorId: 'alex', text: 'Там дорожка справа от моста?' }] },
-    { id: 'clip-city', title: 'Город после дождя', caption: 'Пять минут до дома, а идти совсем не хочется. Ростов умеет быть киношным.', authorId: 'dima', src: '/assets/city-evening.svg', tags: ['#город', '#прогулка'], likes: 74, comments: [{ authorId: 'sergey', text: 'Люблю этот свет на мокром асфальте.' }] },
-    { id: 'clip-coffee', title: 'Наш медленный завтрак', caption: 'Планы на утро: кофе, булочка и никаких планов ☕', authorId: 'katya', src: '/assets/cafe-window.svg', tags: ['#уют', '#выходные'], likes: 96, comments: [{ authorId: 'vika', text: 'Нужно повторить!' }] }
+    { id: 'clip-lake', title: 'Тихий вечер у воды', caption: 'Вышли за кофе и нашли это место. Оставлю здесь, чтобы не забыть 🌅', authorId: 'vika', src: 'assets/clip-lake.svg', tags: ['#вечер', '#рядом'], likes: 128, comments: [{ authorId: 'katya', text: 'Как красиво! Сохранила 💛' }, { authorId: 'alex', text: 'Там дорожка справа от моста?' }] },
+    { id: 'clip-city', title: 'Город после дождя', caption: 'Пять минут до дома, а идти совсем не хочется. Ростов умеет быть киношным.', authorId: 'dima', src: 'assets/city-evening.svg', tags: ['#город', '#прогулка'], likes: 74, comments: [{ authorId: 'sergey', text: 'Люблю этот свет на мокром асфальте.' }] },
+    { id: 'clip-coffee', title: 'Наш медленный завтрак', caption: 'Планы на утро: кофе, булочка и никаких планов ☕', authorId: 'katya', src: 'assets/cafe-window.svg', tags: ['#уют', '#выходные'], likes: 96, comments: [{ authorId: 'vika', text: 'Нужно повторить!' }] }
   ];
 
   const state = {
@@ -214,7 +219,7 @@
       alex: [
         { id: 'alex-1', from: 'them', senderId: 'alex', type: 'text', text: 'Привет! Как дела?', time: '14:22' },
         { id: 'alex-2', from: 'them', senderId: 'alex', type: 'text', text: 'Смотри, какую локацию сегодня нашёл. Это просто космос!', time: '14:23' },
-        { id: 'alex-3', from: 'them', senderId: 'alex', type: 'image', image: '/assets/lake-sunset.svg', time: '14:23' },
+        { id: 'alex-3', from: 'them', senderId: 'alex', type: 'image', image: 'assets/lake-sunset.svg', time: '14:23' },
         { id: 'alex-4', from: 'me', senderId: 'me', type: 'text', text: 'Вау! 😍 Невероятно красиво!', time: '14:24' },
         { id: 'alex-5', from: 'me', senderId: 'me', type: 'text', text: 'Где это? Хочу туда тоже!', time: '14:24' },
         { id: 'alex-6', from: 'them', senderId: 'alex', type: 'voice', duration: 28, simulated: true, time: '14:25' },
@@ -287,7 +292,7 @@
   }
   async function loadMessages() {
     await prepareEncryption();
-    const encrypted = localStorage.getItem(LS.messages);
+    const encrypted = getStored(LS.messages);
     if (encrypted && state.cryptoEnabled) {
       try {
         const parsed = JSON.parse(await decryptText(encrypted));
@@ -557,9 +562,9 @@
     const query = normalized(state.globalSearch);
     const visiblePosts = myPosts.filter((post) => !query || normalized(post.text || '').includes(query));
     const trackCount = state.favoriteTracks.length;
-    return `<div class="profile-page"><section class="glass-card profile-hero"><div class="profile-cover"><img src="/assets/lake-sunset.svg" alt="Вечерний пейзаж на обложке"><span class="profile-cover-badge">${icon('image', 13)} Обложка профиля</span></div><div class="profile-main-info">${avatar(ME, 'xlarge', true)}<div class="profile-name-block"><h1>${escapeHTML(ME.name)}</h1><div class="profile-status"><i class="status-dot"></i>${escapeHTML(state.profile.status)}</div></div><div class="profile-actions"><button class="secondary-button" data-action="edit-status">${icon('edit', 14)} Изменить статус</button><button class="primary-button" data-action="profile-share">${icon('share', 14)} Поделиться</button></div></div><div class="profile-stats"><div class="profile-stat"><strong>${people.length}</strong>друзей</div><div class="profile-stat"><strong>24</strong>фото</div><div class="profile-stat"><strong>${trackCount}</strong>в избранном</div><div class="profile-stat"><strong>${myPosts.length + 8}</strong>записей</div></div></section>
+    return `<div class="profile-page"><section class="glass-card profile-hero"><div class="profile-cover"><img src="assets/lake-sunset.svg" alt="Вечерний пейзаж на обложке"><span class="profile-cover-badge">${icon('image', 13)} Обложка профиля</span></div><div class="profile-main-info">${avatar(ME, 'xlarge', true)}<div class="profile-name-block"><h1>${escapeHTML(ME.name)}</h1><div class="profile-status"><i class="status-dot"></i>${escapeHTML(state.profile.status)}</div></div><div class="profile-actions"><button class="secondary-button" data-action="edit-status">${icon('edit', 14)} Изменить статус</button><button class="primary-button" data-action="profile-share">${icon('share', 14)} Поделиться</button></div></div><div class="profile-stats"><div class="profile-stat"><strong>${people.length}</strong>друзей</div><div class="profile-stat"><strong>24</strong>фото</div><div class="profile-stat"><strong>${trackCount}</strong>в избранном</div><div class="profile-stat"><strong>${myPosts.length + 8}</strong>записей</div></div></section>
       <div class="profile-layout"><aside class="profile-sidebar"><section class="glass-card profile-about"><div class="section-heading"><h2 class="section-title">О себе</h2>${icon('spark', 15)}</div><p>Собираю хорошие моменты, музыку в дорогу и людей, с которыми можно быть собой.</p><div class="profile-about-line">${icon('pin', 14)}${escapeHTML(state.profile.city)}</div><div class="profile-about-line">${icon('calendar', 14)}День рождения · ${escapeHTML(state.profile.birthday)}</div><div class="profile-about-line">${icon('music', 14)}Сейчас в наушниках · ${escapeHTML(trackById(state.player.trackId).artist)}</div></section>
-        <section class="glass-card gallery-card"><div class="section-heading"><h2 class="section-title">Фотографии</h2><button class="text-button" data-action="show-toast" data-message="Открыта вся галерея">Все 24</button></div><div class="gallery-grid"><button class="gallery-tile" data-action="preview-photo" data-src="/assets/lake-sunset.svg" aria-label="Открыть фото у озера"><img src="/assets/lake-sunset.svg" alt="Озеро на закате" loading="lazy"></button><button class="gallery-tile" data-action="preview-photo" data-src="/assets/city-evening.svg" aria-label="Открыть фото города"><img src="/assets/city-evening.svg" alt="Вечерний город" loading="lazy"></button><button class="gallery-tile" data-action="preview-photo" data-src="/assets/cafe-window.svg" aria-label="Открыть фото кафе"><img src="/assets/cafe-window.svg" alt="Уютное кафе" loading="lazy"></button></div></section></aside>
+        <section class="glass-card gallery-card"><div class="section-heading"><h2 class="section-title">Фотографии</h2><button class="text-button" data-action="show-toast" data-message="Открыта вся галерея">Все 24</button></div><div class="gallery-grid"><button class="gallery-tile" data-action="preview-photo" data-src="assets/lake-sunset.svg" aria-label="Открыть фото у озера"><img src="assets/lake-sunset.svg" alt="Озеро на закате" loading="lazy"></button><button class="gallery-tile" data-action="preview-photo" data-src="assets/city-evening.svg" aria-label="Открыть фото города"><img src="assets/city-evening.svg" alt="Вечерний город" loading="lazy"></button><button class="gallery-tile" data-action="preview-photo" data-src="assets/cafe-window.svg" aria-label="Открыть фото кафе"><img src="assets/cafe-window.svg" alt="Уютное кафе" loading="lazy"></button></div></section></aside>
         <section class="profile-wall"><div class="profile-wall-heading"><h2>Личная стена</h2><span class="muted tiny">Записи друзей и ваши моменты</span></div>${renderPostComposer()}${visiblePosts.map(renderPost).join('') || '<div class="empty-state">Пока нет ваших записей. Поделитесь чем-нибудь хорошим.</div>'}</section></div></div>`;
   }
 
@@ -1076,11 +1081,16 @@
   });
 
   async function boot() {
-    await loadMessages();
-    if (!getChat(state.activeChat)) state.activeChat = 'alex';
-    if (!['feed', 'chats', 'friends', 'music', 'clips', 'profile'].includes(state.tab)) state.tab = 'chats';
-    renderApp();
-    if (state.cryptoError) showToast('Шифрование браузера недоступно: переписка останется только в текущем сеансе');
+    try {
+      await loadMessages();
+      if (!getChat(state.activeChat)) state.activeChat = 'alex';
+      if (!['feed', 'chats', 'friends', 'music', 'clips', 'profile'].includes(state.tab)) state.tab = 'chats';
+      renderApp();
+      if (state.cryptoError) showToast('Шифрование браузера недоступно: переписка останется только в текущем сеансе');
+    } catch (error) {
+      console.error('Не удалось запустить ПУЛЬС:', error);
+      root.innerHTML = '<main role="alert" style="min-height:100vh;display:grid;place-content:center;padding:24px;text-align:center;color:#f3f6fb;font:14px Inter,system-ui,sans-serif;background:#0b0d11"><h1>Не удалось открыть ПУЛЬС</h1><p style="color:#9aa7bb">Обновите страницу или откройте index.html через локальный сервер.</p></main>';
+    }
   }
   boot();
 })();
