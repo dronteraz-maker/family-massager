@@ -1,102 +1,445 @@
+'use strict';
+
 const express = require('express');
-const app = express();
-const http = require('http').createServer(app);
-const io = require('socket.io')(http);
-const fs = require('fs');
-const path = require('path');
+const http = require('node:http');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { Server } = require('socket.io');
+const { createStore } = require('./server/store');
+const {
+  hashPassword, hashPasswordAsync, verifyPasswordAsync, sha256, createSessionToken, parseCookies,
+  normalizeLogin, validateRegistration, validateMessageEnvelope, SESSION_TTL_MS
+} = require('./server/security');
 
-// Настройки
-const PORT = process.env.PORT || 3000;
-const USERS_FILE = './data/users.json';
-const MESSAGES_FILE = './data/messages.json';
+const PORT = Number(process.env.PORT) || 3000;
+const COOKIE_NAME = 'pulse_session';
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "media-src 'self' blob:",
+  "connect-src 'self' ws: wss:",
+  "font-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'"
+].join('; ');
+const DUMMY_PASSWORD_RECORD = (() => {
+  const record = hashPassword('pulse-invalid-login-constant-time');
+  return { password_salt: record.salt, password_hash: record.hash, password_iterations: record.iterations };
+})();
 
-// Создаем файлы данных, если их нет
-if (!fs.existsSync(USERS_FILE)) {
-    fs.writeFileSync(USERS_FILE, JSON.stringify([]));
-}
-if (!fs.existsSync(MESSAGES_FILE)) {
-    fs.writeFileSync(MESSAGES_FILE, JSON.stringify([]));
-}
-
-// Функции для работы с данными
-function getUsers() {
-    return JSON.parse(fs.readFileSync(USERS_FILE, 'utf8'));
-}
-
-function saveUser(username, password) {
-    const users = getUsers();
-    users.push({ username, password, id: Date.now() });
-    fs.writeFileSync(USERS_FILE, JSON.stringify(users, null, 2));
-}
-
-function getMessages() {
-    return JSON.parse(fs.readFileSync(MESSAGES_FILE, 'utf8'));
-}
-
-function saveMessage(message) {
-    const messages = getMessages();
-    messages.push(message);
-    fs.writeFileSync(MESSAGES_FILE, JSON.stringify(messages, null, 2));
+function jsonError(res, status, message, code) {
+  return res.status(status).json({ error: { message, ...(code ? { code } : {}) } });
 }
 
-// Раздача статических файлов
-app.use(express.static('public'));
-app.use(express.json());
-
-// API для регистрации
-app.post('/register', (req, res) => {
-    const { username, password } = req.body;
-    const users = getUsers();
-    
-    if (users.find(u => u.username === username)) {
-        return res.json({ success: false, message: 'Пользователь уже существует' });
+function makeRateLimiter({ windowMs, max, message }) {
+  const clients = new Map();
+  return (req, res, next) => {
+    const now = Date.now();
+    const key = `${req.ip || req.socket.remoteAddress || 'unknown'}:${req.baseUrl}${req.path}`;
+    let item = clients.get(key);
+    if (!item || item.resetAt <= now) item = { count: 0, resetAt: now + windowMs };
+    item.count += 1;
+    clients.set(key, item);
+    if (clients.size > 10_000) {
+      for (const [client, state] of clients) if (state.resetAt <= now) clients.delete(client);
     }
-    
-    saveUser(username, password);
-    res.json({ success: true });
-});
+    res.setHeader('RateLimit-Limit', String(max));
+    res.setHeader('RateLimit-Remaining', String(Math.max(0, max - item.count)));
+    res.setHeader('RateLimit-Reset', String(Math.ceil(item.resetAt / 1000)));
+    if (item.count > max) return jsonError(res, 429, message, 'RATE_LIMITED');
+    next();
+  };
+}
 
-// API для входа
-app.post('/login', (req, res) => {
-    const { username, password } = req.body;
-    const users = getUsers();
-    const user = users.find(u => u.username === username && u.password === password);
-    
-    if (user) {
-        res.json({ success: true, username: user.username });
-    } else {
-        res.json({ success: false, message: 'Неверный логин или пароль' });
+function guardSameOrigin(req, res, next) {
+  const fetchSite = req.get('sec-fetch-site');
+  if (fetchSite === 'cross-site') return jsonError(res, 403, 'Запрос отклонён политикой безопасности.', 'ORIGIN_REJECTED');
+  const origin = req.get('origin');
+  if (!origin) return next(); // Non-browser clients can authenticate without a browser Origin header.
+  try {
+    const originUrl = new URL(origin);
+    const forwardedHost = process.env.TRUST_PROXY === '1' ? String(req.get('x-forwarded-host') || '').split(',')[0].trim() : '';
+    const requestHost = String(forwardedHost || req.get('host') || '').toLowerCase();
+    if (!['http:', 'https:'].includes(originUrl.protocol) || originUrl.host.toLowerCase() !== requestHost || (req.secure && originUrl.protocol !== 'https:')) {
+      return jsonError(res, 403, 'Запрос отклонён политикой безопасности.', 'ORIGIN_REJECTED');
     }
-});
+  } catch { return jsonError(res, 403, 'Некорректный источник запроса.', 'ORIGIN_REJECTED'); }
+  next();
+}
 
-// API для получения сообщений
-app.get('/messages', (req, res) => {
-    res.json(getMessages());
-});
+function setSessionCookie(res, token) {
+  const maxAge = Math.floor(SESSION_TTL_MS / 1000);
+  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure}`);
+}
+function clearSessionCookie(res) {
+  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secure}`);
+}
+function extractAvatar(input) {
+  if (!input) return null;
+  if (typeof input !== 'string' || input.length > 1_000_000) throw new Error('Аватар должен быть изображением до 700 КБ.');
+  const match = input.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/);
+  if (!match) throw new Error('Поддерживаются изображения JPEG, PNG и WebP.');
+  const data = Buffer.from(match[2], 'base64');
+  if (data.length > 700 * 1024) throw new Error('Аватар должен быть не больше 700 КБ.');
+  const mime = sniffMime(data, 'image');
+  if (!mime || mime !== `image/${match[1] === 'jpeg' ? 'jpeg' : match[1]}`) throw new Error('Файл не похож на изображение заявленного типа.');
+  return { data, mime };
+}
+function sniffMime(buffer, kind) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 8) return null;
+  if (kind === 'image') {
+    if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
+    if (buffer.subarray(0, 8).equals(Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]))) return 'image/png';
+    if (buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+    return null;
+  }
+  if (kind === 'audio') {
+    if (buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WAVE') return 'audio/wav';
+    if (buffer.toString('ascii', 0, 3) === 'ID3' || (buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0)) return 'audio/mpeg';
+    if (buffer.toString('ascii', 0, 4) === 'OggS') return 'audio/ogg';
+    if (buffer.subarray(0, 4).equals(Buffer.from([0x1a,0x45,0xdf,0xa3]))) return 'audio/webm';
+    if (buffer.toString('ascii', 4, 8) === 'ftyp') return 'audio/mp4';
+    return null;
+  }
+  if (kind === 'video') {
+    if (buffer.subarray(0, 4).equals(Buffer.from([0x1a,0x45,0xdf,0xa3]))) return 'video/webm';
+    if (buffer.toString('ascii', 4, 8) === 'ftyp') return 'video/mp4';
+    return null;
+  }
+  return null;
+}
+function sanitizeFilename(value) {
+  return String(value || 'media').replace(/[\r\n\0]/g, '').split(/[\\/]/).pop().slice(0, 180) || 'media';
+}
+function serializeMediaHeaders(res, media) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Type', media.is_encrypted ? 'application/octet-stream' : media.mime);
+  res.setHeader('Content-Length', String(media.data.length));
+  res.setHeader('Cache-Control', media.is_encrypted ? 'private, no-store' : 'private, max-age=900');
+  res.setHeader('Content-Disposition', 'inline');
+  res.send(Buffer.from(media.data));
+}
 
-// WebSocket соединения
-io.on('connection', (socket) => {
-    console.log('Пользователь подключился');
-    
-    // Отправка нового сообщения
-    socket.on('sendMessage', (data) => {
-        const message = {
-            username: data.username,
-            text: data.text,
-            time: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }),
-            id: Date.now()
-        };
-        
-        saveMessage(message);
-        io.emit('newMessage', message); // Отправляем всем
+function createApplication(options = {}) {
+  const store = options.store || createStore(options.dbPath || process.env.PULSE_DB_PATH);
+  store.deleteExpiredSessions?.();
+  const sessionCleanup = setInterval(() => store.deleteExpiredSessions?.(), 60 * 60 * 1000);
+  sessionCleanup.unref?.();
+  const onlineCounts = new Map();
+  const onlineSet = { has: (id) => (onlineCounts.get(id) || 0) > 0 };
+  const app = express();
+  const server = http.createServer(app);
+  const io = new Server(server, { serveClient: true, maxHttpBufferSize: 1_000_000 });
+
+  app.disable('x-powered-by');
+  if (process.env.TRUST_PROXY === '1') app.set('trust proxy', 1);
+  app.use((req, res, next) => {
+    res.setHeader('Content-Security-Policy', CSP);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    if (req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
+    if (process.env.NODE_ENV === 'production') res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+    next();
+  });
+  app.use(guardSameOrigin);
+  app.use(express.json({ limit: '1mb', strict: true }));
+
+  const authLimit = makeRateLimiter({ windowMs: 15 * 60 * 1000, max: 12, message: 'Слишком много попыток. Попробуйте позже.' });
+  const messageLimit = makeRateLimiter({ windowMs: 60 * 1000, max: 90, message: 'Слишком много сообщений. Подождите немного.' });
+  const uploadLimit = makeRateLimiter({ windowMs: 60 * 1000, max: 20, message: 'Лимит загрузок на минуту исчерпан.' });
+
+  function requireAuth(req, res, next) {
+    const token = parseCookies(req.headers.cookie)[COOKIE_NAME];
+    const account = store.getSessionAccount(token);
+    if (!account) {
+      if (token) store.deleteSession(token);
+      clearSessionCookie(res);
+      return jsonError(res, 401, 'Войдите в Пульс, чтобы продолжить.', 'AUTH_REQUIRED');
+    }
+    req.sessionToken = token;
+    req.account = account;
+    req.user = store.getProfile(account.id, onlineSet.has(account.id));
+    next();
+  }
+  function ensurePublicMedia(req, res, mediaId, kind) {
+    if (!store.userOwnsMedia(req.user.id, mediaId, kind)) {
+      jsonError(res, 400, 'Файл не найден или принадлежит другому пользователю.', 'INVALID_MEDIA');
+      return false;
+    }
+    return true;
+  }
+
+  app.get('/api/health', (req, res) => res.json({ status: 'ok' }));
+  app.get('/api/meta', (req, res) => res.json({ hasAccounts: store.countUsers() > 0 }));
+  app.get('/api/session', (req, res) => {
+    const token = parseCookies(req.headers.cookie)[COOKIE_NAME];
+    const account = store.getSessionAccount(token);
+    if (!account) return res.json({ user: null });
+    return res.json({ user: store.getProfile(account.id, onlineSet.has(account.id)), keyBackup: JSON.parse(account.key_backup) });
+  });
+
+  app.post('/api/auth/register', authLimit, async (req, res) => {
+    let input; let avatar;
+    try {
+      input = validateRegistration(req.body);
+      avatar = extractAvatar(req.body.avatarData);
+    } catch (error) {
+      return jsonError(res, 400, error.message || 'Проверьте данные регистрации.', 'INVALID_REGISTRATION');
+    }
+    try {
+      const passwordRecord = await hashPasswordAsync(input.password);
+      const user = store.createAccount({
+        fullName: input.fullName, username: input.username, login: input.login,
+        passwordSalt: passwordRecord.salt, passwordHash: passwordRecord.hash, passwordIterations: passwordRecord.iterations,
+        publicKey: input.publicKey, keyBackup: input.keyBackup, avatar
+      });
+      const token = createSessionToken();
+      store.createSession(user.id, token);
+      setSessionCookie(res, token);
+      return res.status(201).json({ user: store.getProfile(user.id, true), keyBackup: input.keyBackup ? JSON.parse(input.keyBackup) : null });
+    } catch (error) {
+      if (error.code === 'SQLITE_CONSTRAINT_UNIQUE' || error.code === 'ACCOUNT_IDENTIFIER_CONFLICT' || /UNIQUE constraint failed/.test(error.message)) return jsonError(res, 409, 'Этот никнейм или логин уже занят.', 'ACCOUNT_EXISTS');
+      console.error('Account registration error:', error.message);
+      return jsonError(res, 500, 'Не удалось создать аккаунт. Попробуйте позже.', 'REGISTRATION_FAILED');
+    }
+  });
+
+  app.post('/api/auth/login', authLimit, async (req, res) => {
+    const login = normalizeLogin(req.body?.login);
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (login.length < 3 || login.length > 254 || password.length > 128) return jsonError(res, 400, 'Проверьте логин и пароль.', 'INVALID_LOGIN');
+    try {
+      const account = store.findAccountByLogin(login);
+      const verified = await verifyPasswordAsync(password, account || DUMMY_PASSWORD_RECORD);
+      if (!account || !verified) return jsonError(res, 401, 'Неверный логин или пароль.', 'LOGIN_FAILED');
+      const token = createSessionToken();
+      store.createSession(account.id, token);
+      setSessionCookie(res, token);
+      return res.json({ user: store.getProfile(account.id, onlineSet.has(account.id)), keyBackup: JSON.parse(account.key_backup) });
+    } catch (error) {
+      console.error('Password verification error:', error.message);
+      return jsonError(res, 500, 'Не удалось выполнить вход. Попробуйте позже.', 'LOGIN_FAILED_INTERNAL');
+    }
+  });
+
+  app.post('/api/auth/logout', requireAuth, (req, res) => {
+    store.deleteSession(req.sessionToken);
+    io.in(`session:${sha256(req.sessionToken)}`).disconnectSockets(true);
+    clearSessionCookie(res);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/users', requireAuth, (req, res) => {
+    res.json({ users: store.searchUsers(req.query.q, req.user.id, onlineSet) });
+  });
+  app.get('/api/users/:id', requireAuth, (req, res) => {
+    const user = store.getProfile(req.params.id, onlineSet.has(req.params.id));
+    if (!user || user.id === req.user.id) return jsonError(res, 404, 'Пользователь не найден.', 'USER_NOT_FOUND');
+    res.json({ user });
+  });
+  app.patch('/api/profile', requireAuth, (req, res) => {
+    const updates = {};
+    if (Object.hasOwn(req.body || {}, 'status')) {
+      const status = String(req.body.status || '').trim();
+      if (status.length > 160) return jsonError(res, 400, 'Статус должен быть короче 160 символов.', 'INVALID_STATUS');
+      updates.status = status;
+    }
+    if (Object.hasOwn(req.body || {}, 'avatarMediaId')) {
+      const id = String(req.body.avatarMediaId || '');
+      if (id && !ensurePublicMedia(req, res, id, 'image')) return;
+      updates.avatarMediaId = id || null;
+    }
+    if (!Object.keys(updates).length) return jsonError(res, 400, 'Нет изменений профиля.', 'EMPTY_UPDATE');
+    if (updates.avatarMediaId === null) {
+      store.db.prepare('UPDATE users SET avatar_media_id=NULL WHERE id=?').run(req.user.id);
+      delete updates.avatarMediaId;
+    }
+    const user = Object.keys(updates).length ? store.updateProfile(req.user.id, updates) : store.getProfile(req.user.id, onlineSet.has(req.user.id));
+    res.json({ user });
+  });
+
+  app.get('/api/chats', requireAuth, (req, res) => res.json({ chats: store.listChats(req.user.id, onlineSet) }));
+  app.get('/api/messages/:peerId', requireAuth, (req, res) => {
+    const peer = store.getProfile(req.params.peerId, onlineSet.has(req.params.peerId));
+    if (!peer || peer.id === req.user.id) return jsonError(res, 404, 'Диалог не найден.', 'PEER_NOT_FOUND');
+    const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 100));
+    res.json({ peer, messages: store.listMessages(req.user.id, peer.id, limit) });
+  });
+  app.post('/api/messages', requireAuth, messageLimit, (req, res) => {
+    try {
+      const recipientId = String(req.body?.recipientId || '');
+      if (!recipientId || recipientId === req.user.id || !store.getAccount(recipientId)) return jsonError(res, 404, 'Получатель не найден.', 'RECIPIENT_NOT_FOUND');
+      const envelope = validateMessageEnvelope(req.body);
+      const attachmentId = req.body.attachmentId ? String(req.body.attachmentId) : null;
+      if (attachmentId && !store.userOwnsMedia(req.user.id, attachmentId, 'encrypted', true)) return jsonError(res, 400, 'Зашифрованное вложение не найдено.', 'INVALID_ATTACHMENT');
+      const message = store.createMessage({ id: crypto.randomUUID(), senderId: req.user.id, recipientId, ...envelope, attachmentId });
+      io.to(`user:${req.user.id}`).to(`user:${recipientId}`).emit('message:new', message);
+      return res.status(201).json({ message });
+    } catch (error) {
+      return jsonError(res, 400, error.message || 'Не удалось отправить сообщение.', 'INVALID_MESSAGE');
+    }
+  });
+
+  app.post('/api/media', requireAuth, uploadLimit, express.raw({ type: 'application/octet-stream', limit: '50mb' }), (req, res) => {
+    if (!Buffer.isBuffer(req.body) || !req.body.length) return jsonError(res, 400, 'Файл пустой.', 'EMPTY_FILE');
+    const kind = String(req.get('x-media-kind') || '');
+    if (!['image', 'audio', 'video'].includes(kind)) return jsonError(res, 400, 'Неизвестный тип файла.', 'INVALID_MEDIA_KIND');
+    const maxSize = { image: 10, audio: 20, video: 50 }[kind] * 1024 * 1024;
+    if (req.body.length > maxSize) return jsonError(res, 413, `Файл превышает лимит ${maxSize / 1024 / 1024} МБ.`, 'FILE_TOO_LARGE');
+    const mime = sniffMime(req.body, kind);
+    if (!mime) return jsonError(res, 415, 'Содержимое файла не соответствует допустимому типу.', 'INVALID_FILE_SIGNATURE');
+    try {
+      const id = store.addMedia({ ownerId: req.user.id, kind, mime, originalName: sanitizeFilename(req.get('x-file-name')), isPublic: true, data: req.body });
+      res.status(201).json({ media: { id, url: `/api/media/${id}`, kind, mime, size: req.body.length } });
+    } catch (error) { jsonError(res, 500, 'Не удалось сохранить файл.', 'MEDIA_SAVE_FAILED'); }
+  });
+  app.post('/api/media/encrypted', requireAuth, uploadLimit, express.raw({ type: 'application/octet-stream', limit: '51mb' }), (req, res) => {
+    const maxCiphertextSize = 50 * 1024 * 1024 + 16;
+    if (!Buffer.isBuffer(req.body) || req.body.length < 16) return jsonError(res, 400, 'Зашифрованное вложение повреждено.', 'INVALID_CIPHERTEXT');
+    if (req.body.length > maxCiphertextSize) return jsonError(res, 413, 'Зашифрованное вложение превышает лимит 50 МБ.', 'FILE_TOO_LARGE');
+    try {
+      const id = store.addMedia({ ownerId: req.user.id, kind: 'encrypted', mime: 'application/octet-stream', originalName: 'encrypted.bin', encrypted: true, data: req.body });
+      res.status(201).json({ media: { id, size: req.body.length } });
+    } catch { jsonError(res, 500, 'Не удалось сохранить зашифрованное вложение.', 'MEDIA_SAVE_FAILED'); }
+  });
+  app.get('/api/media/:id', requireAuth, (req, res) => {
+    const media = store.getMedia(req.params.id, req.user.id);
+    if (!media) return jsonError(res, 404, 'Файл не найден.', 'MEDIA_NOT_FOUND');
+    serializeMediaHeaders(res, media);
+  });
+
+  app.get('/api/posts', requireAuth, (req, res) => {
+    const posts = store.listPosts(req.user.id, req.query.mine === '1');
+    for (const post of posts) post.comments = store.listComments(post.id);
+    res.json({ posts });
+  });
+  app.post('/api/posts', requireAuth, (req, res) => {
+    const content = String(req.body?.content || '').trim();
+    const mediaId = req.body?.mediaId ? String(req.body.mediaId) : null;
+    if (content.length > 4000) return jsonError(res, 400, 'Запись должна быть короче 4000 символов.', 'POST_TOO_LONG');
+    if (!content && !mediaId) return jsonError(res, 400, 'Добавьте текст или фотографию.', 'EMPTY_POST');
+    if (mediaId && !ensurePublicMedia(req, res, mediaId, 'image')) return;
+    const post = store.createPost({ authorId: req.user.id, content, mediaId });
+    res.status(201).json({ post });
+  });
+  app.post('/api/posts/:id/like', requireAuth, (req, res) => {
+    if (!store.getPost(req.params.id, req.user.id)) return jsonError(res, 404, 'Запись не найдена.', 'POST_NOT_FOUND');
+    res.json(store.togglePostLike(req.params.id, req.user.id));
+  });
+  app.post('/api/posts/:id/comments', requireAuth, (req, res) => {
+    if (!store.getPost(req.params.id, req.user.id)) return jsonError(res, 404, 'Запись не найдена.', 'POST_NOT_FOUND');
+    const content = String(req.body?.content || '').trim();
+    if (!content || content.length > 500) return jsonError(res, 400, 'Комментарий должен содержать от 1 до 500 символов.', 'INVALID_COMMENT');
+    const comment = store.addComment(req.params.id, req.user.id, content);
+    const author = store.getProfile(req.user.id, onlineSet.has(req.user.id));
+    res.status(201).json({ comment: { id: comment.id, content: comment.content, createdAt: comment.created_at, author } });
+  });
+
+  app.get('/api/tracks', requireAuth, (req, res) => res.json({ tracks: store.listTracks(req.user.id) }));
+  app.post('/api/tracks', requireAuth, (req, res) => {
+    const title = String(req.body?.title || '').trim().slice(0, 120);
+    const artist = String(req.body?.artist || '').trim().slice(0, 120);
+    const mediaId = String(req.body?.mediaId || '');
+    if (!title || !mediaId) return jsonError(res, 400, 'Укажите название трека и загрузите аудио.', 'INVALID_TRACK');
+    if (!ensurePublicMedia(req, res, mediaId, 'audio')) return;
+    const id = store.createTrack({ ownerId: req.user.id, title, artist, mediaId });
+    res.status(201).json({ track: store.listTracks(req.user.id).find((track) => track.id === id) });
+  });
+  app.post('/api/tracks/:id/favorite', requireAuth, (req, res) => {
+    try { res.json(store.toggleTrackFavorite(req.user.id, req.params.id)); }
+    catch { jsonError(res, 404, 'Трек не найден.', 'TRACK_NOT_FOUND'); }
+  });
+  app.get('/api/clips', requireAuth, (req, res) => res.json({ clips: store.listClips(req.user.id) }));
+  app.post('/api/clips', requireAuth, (req, res) => {
+    const caption = String(req.body?.caption || '').trim().slice(0, 500);
+    const mediaId = String(req.body?.mediaId || '');
+    if (!mediaId || !ensurePublicMedia(req, res, mediaId, 'video')) return;
+    const id = store.createClip({ ownerId: req.user.id, caption, mediaId });
+    res.status(201).json({ clip: store.listClips(req.user.id).find((clip) => clip.id === id) });
+  });
+  app.post('/api/clips/:id/like', requireAuth, (req, res) => {
+    try { res.json(store.toggleClipLike(req.params.id, req.user.id)); }
+    catch { jsonError(res, 404, 'Клип не найден.', 'CLIP_NOT_FOUND'); }
+  });
+  app.post('/api/clips/:id/comments', requireAuth, (req, res) => {
+    if (!store.db.prepare('SELECT 1 FROM clips WHERE id=?').get(req.params.id)) return jsonError(res, 404, 'Клип не найден.', 'CLIP_NOT_FOUND');
+    const content = String(req.body?.content || '').trim();
+    if (!content || content.length > 500) return jsonError(res, 400, 'Комментарий должен содержать от 1 до 500 символов.', 'INVALID_COMMENT');
+    const comment = store.addClipComment(req.params.id, req.user.id, content);
+    const author = store.getProfile(req.user.id, onlineSet.has(req.user.id));
+    res.status(201).json({ comment: { id: comment.id, content: comment.content, createdAt: comment.created_at, author } });
+  });
+
+  app.use('/api', (req, res) => jsonError(res, 404, 'Такого API-метода нет.', 'NOT_FOUND'));
+  app.use(express.static(PUBLIC_DIR, { index: 'index.html', dotfiles: 'deny', maxAge: process.env.NODE_ENV === 'production' ? '1h' : 0 }));
+  app.get('*', (req, res) => res.sendFile(path.join(PUBLIC_DIR, 'index.html')));
+  app.use((error, req, res, next) => {
+    if (res.headersSent) return next(error);
+    if (error.type === 'entity.too.large') return jsonError(res, 413, 'Запрос слишком большой.', 'REQUEST_TOO_LARGE');
+    console.error('HTTP error:', error.message);
+    return jsonError(res, 500, 'Внутренняя ошибка сервера.', 'SERVER_ERROR');
+  });
+
+  io.use((socket, next) => {
+    const token = parseCookies(socket.handshake.headers.cookie)[COOKIE_NAME];
+    const account = store.getSessionAccount(token);
+    if (!account) return next(new Error('Требуется авторизация'));
+    socket.data.userId = account.id;
+    socket.data.sessionHash = sha256(token);
+    next();
+  });
+  io.on('connection', (socket) => {
+    const userId = socket.data.userId;
+    onlineCounts.set(userId, (onlineCounts.get(userId) || 0) + 1);
+    socket.join(`user:${userId}`);
+    socket.join(`session:${socket.data.sessionHash}`);
+    io.emit('presence:update', { userId, online: true });
+    socket.on('chat:typing', (payload) => {
+      const recipientId = typeof payload === 'string' ? payload : payload?.recipientId;
+      const typing = typeof payload === 'object' && Boolean(payload?.typing);
+      if (typeof recipientId === 'string' && recipientId !== userId && store.getAccount(recipientId)) {
+        io.to(`user:${recipientId}`).emit('chat:typing', { userId, typing });
+      }
     });
-    
     socket.on('disconnect', () => {
-        console.log('Пользователь отключился');
+      const count = Math.max(0, (onlineCounts.get(userId) || 1) - 1);
+      if (count) onlineCounts.set(userId, count);
+      else onlineCounts.delete(userId);
+      if (!count) io.emit('presence:update', { userId, online: false });
     });
-});
+  });
 
-// Запуск сервера
-http.listen(PORT, () => {
-    console.log(`Сервер запущен на http://localhost:${PORT}`);
-});
+  return {
+    app, server, io, store,
+    listen(port = 0, host = '127.0.0.1') { return new Promise((resolve) => server.listen(port, host, () => resolve(server.address()))); },
+    close() {
+      clearInterval(sessionCleanup);
+      return new Promise((resolve, reject) => {
+        io.close(() => { try { store.close(); resolve(); } catch (error) { reject(error); } });
+      });
+    }
+  };
+}
+
+if (require.main === module) {
+  const application = createApplication();
+  application.server.listen(PORT, '0.0.0.0', () => {
+    console.log(`ПУЛЬС запущен на порту ${PORT}`);
+  });
+  const shutdown = () => application.close().finally(() => process.exit(0));
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+module.exports = { createApplication, sniffMime, CSP };

@@ -4,12 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#0b0d11">
-  <meta name="description" content="ПУЛЬС — близкие к людям. Мессенджер, музыка и жизнь друзей в одном месте.">
+  <meta name="description" content="ПУЛЬС — пространство для настоящего общения.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'">
   <title>ПУЛЬС — ближе к людям</title>
   <link rel="stylesheet" href="styles.css">
-  <script src="app.js" defer></script>
+  <script src="/socket.io/socket.io.js" defer></script>
+  <script type="module" src="app.js"></script>
 </head>
 <body>
-  <div id="app" aria-live="polite"></div>
+  <div id="app"><div class="boot-screen"><span class="boot-pulse"></span><strong>ПУЛЬС</strong><span>Загружаем защищённое пространство…</span></div></div>
 </body>
 </html>

@@ -2,6 +2,9 @@ node_modules/
 .data/
 *.log
 .DS_Store
+# Runtime databases and SQLite sidecar files
+/data/*.sqlite*
+/data/*.db*
 # Runtime files created by the legacy server
 /data/users.json
 /data/messages.json
