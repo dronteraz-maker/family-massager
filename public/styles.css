@@ -36,6 +36,7 @@ button:disabled { opacity:.48; cursor:not-allowed; }
 .boot-screen { min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; color:#dfe8f7; }
 .boot-screen strong { font-size:22px; letter-spacing:.11em; }
 .boot-screen span:last-child { color:var(--muted); font-size:12px; }
+.boot-screen .boot-help { max-width:min(460px,calc(100vw - 32px)); margin-top:5px; color:#77869b; font-size:11px; line-height:1.55; text-align:center; }
 .boot-pulse { width:56px; height:40px; display:block; background:linear-gradient(90deg,transparent 0%,#13cde4 22%,#13cde4 78%,transparent 100%); clip-path:polygon(0 48%,24% 48%,35% 0,50% 100%,63% 38%,70% 51%,100% 51%,100% 59%,66% 59%,61% 52%,50% 100%,36% 23%,29% 56%,0 56%); filter:drop-shadow(0 0 12px rgba(22,202,230,.7)); animation:pulse 1.7s ease-in-out infinite; }
 .app-shell { width:100%; min-height:100vh; margin:0 auto; padding:clamp(10px,1.4vw,24px) clamp(12px,2.1vw,48px) clamp(16px,2vw,36px); display:flex; flex-direction:column; gap:clamp(12px,1.4vw,22px); }
 .glass { border:1px solid var(--border); border-radius:var(--radius); background:linear-gradient(145deg,rgba(21,27,39,.91),rgba(14,19,29,.91)); box-shadow:var(--shadow); backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); }

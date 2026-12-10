@@ -34,6 +34,12 @@
     mount.replaceChildren(shell);
   }
 
+  if (window.location.protocol === 'file:') {
+    showBootError('Нужен локальный сервер', 'Не открывайте index.html двойным щелчком. В папке проекта выполните npm start, затем откройте http://localhost:3000.');
+    ready = true;
+    return;
+  }
+
   window.addEventListener('error', (event) => {
     if (event.target !== window) {
       if (event.target?.tagName !== 'SCRIPT' || event.target.type !== 'module') return;
