@@ -1,0 +1,7 @@
+node_modules/
+.data/
+*.log
+.DS_Store
+# Runtime files created by the legacy server
+/data/users.json
+/data/messages.json
