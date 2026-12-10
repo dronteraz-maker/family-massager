@@ -2,7 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const Database = require('better-sqlite3');
+const { DatabaseSync } = require('node:sqlite');
 const { randomUUID } = require('node:crypto');
 const { sha256, SESSION_TTL_MS } = require('./security');
 
@@ -15,10 +15,22 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
     fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
     fs.chmodSync(path.dirname(filename), 0o700);
   }
-  const db = new Database(filename);
+  const db = new DatabaseSync(filename);
   if (filename !== ':memory:') fs.chmodSync(filename, 0o600);
   db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
   if (filename !== ':memory:') db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+
+  function inTransaction(callback) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = callback();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* Keep the original transaction error. */ }
+      throw error;
+    }
+  }
   db.exec(`
     CREATE TABLE IF NOT EXISTS media (
       id TEXT PRIMARY KEY,
@@ -146,9 +158,9 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
   const legacyUsers = db.prepare("SELECT id,full_name,username FROM users WHERE search_text = ''").all();
   if (legacyUsers.length) {
     const updateSearchText = db.prepare('UPDATE users SET search_text=? WHERE id=?');
-    db.transaction((rows) => {
-      for (const row of rows) updateSearchText.run(foldSearch(`${row.full_name} ${row.username}`), row.id);
-    })(legacyUsers);
+    inTransaction(() => {
+      for (const row of legacyUsers) updateSearchText.run(foldSearch(`${row.full_name} ${row.username}`), row.id);
+    });
   }
 
   const selectUser = db.prepare('SELECT * FROM users WHERE id = ?');
@@ -175,23 +187,20 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
     createAccount(account) {
       const id = randomUUID();
       const createdAt = Date.now();
-      db.exec('BEGIN IMMEDIATE');
-      try {
+      inTransaction(() => {
         const collision = db.prepare('SELECT 1 FROM users WHERE username=? COLLATE NOCASE OR login=? COLLATE NOCASE LIMIT 1').get(account.login, account.username);
         if (collision) {
           const error = new Error('Этот никнейм или логин уже занят.'); error.code = 'ACCOUNT_IDENTIFIER_CONFLICT'; throw error;
         }
         db.prepare(`INSERT INTO users(id,full_name,username,search_text,login,password_salt,password_hash,password_iterations,public_key,key_backup,created_at)
           VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(id, account.fullName, account.username, foldSearch(`${account.fullName} ${account.username}`), account.login, account.passwordSalt, account.passwordHash, account.passwordIterations, account.publicKey, account.keyBackup, createdAt);
-        let avatarId = null;
         if (account.avatar) {
-          avatarId = randomUUID();
+          const avatarId = randomUUID();
           db.prepare(`INSERT INTO media(id,owner_id,kind,mime,original_name,is_public,is_encrypted,data,created_at)
             VALUES(?,?,?,?,?,1,0,?,?)`).run(avatarId, id, 'image', account.avatar.mime, 'avatar', account.avatar.data, createdAt);
           db.prepare('UPDATE users SET avatar_media_id = ? WHERE id = ?').run(avatarId, id);
         }
-        db.exec('COMMIT');
-      } catch (error) { db.exec('ROLLBACK'); throw error; }
+      });
       return getProfile(id);
     },
     createSession(userId, token) {

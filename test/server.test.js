@@ -108,7 +108,7 @@ test('empty database, register two accounts, authenticate, find and message each
   assert.equal(sent.response.status, 201);
   assert.equal(sent.payload.message.ciphertext, ciphertext);
   const stored = application.store.db.prepare('SELECT iv,ciphertext FROM messages').get();
-  assert.deepEqual(stored, { iv, ciphertext });
+  assert.deepEqual({ ...stored }, { iv, ciphertext });
   assert.equal(Object.hasOwn(stored, 'plaintext'), false);
 
   const inbox = await request(`/api/messages/${a.payload.user.id}`, { cookie: cookieB });
@@ -152,8 +152,9 @@ test('empty database, register two accounts, authenticate, find and message each
   assert.deepEqual(receivedPayload, attachmentPayload);
   const attachmentDownload = await request(`/api/media/${uploadedAttachment.payload.media.id}`, { cookie: cookieB });
   assert.equal(attachmentDownload.response.status, 200);
-  assert.deepEqual(application.store.getMedia(uploadedAttachment.payload.media.id, b.payload.user.id).data, Buffer.from(encryptedAttachment.ciphertext));
-  assert.notDeepEqual(application.store.getMedia(uploadedAttachment.payload.media.id, b.payload.user.id).data, plainAttachment);
+  const storedEncryptedBytes = Buffer.from(application.store.getMedia(uploadedAttachment.payload.media.id, b.payload.user.id).data);
+  assert.deepEqual(storedEncryptedBytes, Buffer.from(encryptedAttachment.ciphertext));
+  assert.notDeepEqual(storedEncryptedBytes, plainAttachment);
 
   const chats = await request('/api/chats', { cookie: cookieB });
   assert.equal(chats.payload.chats.length, 1);
