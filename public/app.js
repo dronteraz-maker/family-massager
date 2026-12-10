@@ -1102,20 +1102,27 @@ root.addEventListener('keydown', (event) => {
 });
 
 // Page switching is a visibility/state update; the shared shell, navigation and styles are mounted once.
+function markBootReady() { window.dispatchEvent(new Event('pulse:ready')); }
 async function bootstrap() {
   try {
-    const session = await api('/api/session');
+    const session = await api('/api/session', { timeout: 9_000 });
     if (session.user) {
       state.user = session.user; state.keyBackup = session.keyBackup;
       state.privateKey = await loadPrivateKey(session.user.id);
-      if (!state.privateKey) { showAuth({ mode: 'login', unlock: true, hasAccounts: true, prefillLogin: session.user.username }); return; }
-      await mountApplication(); return;
+      if (!state.privateKey) {
+        showAuth({ mode: 'login', unlock: true, hasAccounts: true, prefillLogin: session.user.username });
+        markBootReady(); return;
+      }
+      await mountApplication(); markBootReady(); return;
     }
-    const meta = await api('/api/meta'); showAuth({ mode: meta.hasAccounts ? 'login' : 'register', hasAccounts: meta.hasAccounts });
+    const meta = await api('/api/meta', { timeout: 9_000 });
+    showAuth({ mode: meta.hasAccounts ? 'login' : 'register', hasAccounts: meta.hasAccounts });
+    markBootReady();
   } catch (error) {
     root.replaceChildren(); const shell = el('main', 'auth-shell'); const card = el('section', 'auth-card');
-    append(card, authLogo(), el('h1', 'auth-title', 'ПУЛЬС пока недоступен'), el('p', 'auth-subtitle', 'Запустите сервер командой npm start и откройте приложение по адресу http://localhost:3000.'));
+    append(card, authLogo(), el('h1', 'auth-title', 'ПУЛЬС пока недоступен'), el('p', 'auth-subtitle', error.message || 'Не удалось связаться с сервером. Проверьте подключение и повторите попытку.'));
     const retry = actionButton('Попробовать снова', 'retry-bootstrap', 'arrowLeft', 'primary-button auth-submit'); card.append(retry); shell.append(card); root.append(shell);
+    markBootReady();
   }
 }
 root.addEventListener('click', (event) => {

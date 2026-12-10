@@ -12,8 +12,22 @@ export async function api(path, options = {}) {
     headers.set('Content-Type', 'application/json');
     init.body = JSON.stringify(options.body);
   }
-  const response = await fetch(path, init);
-  return readResponse(response);
+
+  const timeoutMs = Number.isFinite(options.timeout) ? options.timeout : 20_000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  init.signal = controller.signal;
+  try {
+    const response = await fetch(path, init);
+    return await readResponse(response);
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error(`Сервер не ответил за ${Math.ceil(timeoutMs / 1000)} секунд. Проверьте подключение и повторите попытку.`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function uploadMedia(file, kind, encrypted = false) {
