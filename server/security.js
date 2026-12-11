@@ -104,7 +104,10 @@ function validateRegistration(input = {}) {
 
   const publicKey = validatePublicKey(input.publicKey);
   const keyBackup = validateKeyBackup(input.keyBackup);
-  return { fullName, username, login, password, publicKey, keyBackup, ...validateProfileFields(input) };
+  const profile = validateProfileFields(input);
+  if (!profile.city) throw new Error('Укажите город — это поле обязательно для регистрации.');
+  if (!profile.birthDate) throw new Error('Укажите дату рождения — это поле обязательно для регистрации.');
+  return { fullName, username, login, password, publicKey, keyBackup, ...profile };
 }
 
 function validatePublicKey(value) {

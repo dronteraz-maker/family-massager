@@ -39,7 +39,9 @@ const registration = (name, username, login, seed, identity) => ({
   login,
   password: 'A-strong-password-482!',
   publicKey: identity?.publicKey || makePublicKey(seed),
-  keyBackup: identity?.keyBackup || makeKeyBackup(seed)
+  keyBackup: identity?.keyBackup || makeKeyBackup(seed),
+  city: 'Ростов-на-Дону',
+  birthDate: '1992-06-14'
 });
 
 async function createTestApplication(t) {
@@ -243,6 +245,26 @@ test('clips, posts, comments, likes and protected media reject invalid input', a
   assert.equal(clipList.payload.clips[0].comments[0].content, 'Первый комментарий');
 });
 
+test('registration requires city and valid birth date', async (t) => {
+  const { request } = await createTestApplication(t);
+  for (const body of [
+    { ...registration('Город пропущен', 'no_city', 'no-city@example.test', 81), city: '' },
+    { ...registration('Дата пропущена', 'no_birth', 'no-birth@example.test', 82), birthDate: '' },
+    { ...registration('Дата некорректна', 'bad_birth', 'bad-birth@example.test', 83), birthDate: '1992-02-30' }
+  ]) {
+    const response = await request('/api/auth/register', { method: 'POST', body });
+    assert.equal(response.response.status, 400);
+    assert.equal(response.payload.error.code, 'INVALID_REGISTRATION');
+    assert.match(response.payload.error.message, /город|дату рождения/i);
+  }
+  const valid = await request('/api/auth/register', {
+    method: 'POST', body: registration('Анна Обязательная', 'anna_required', 'anna-required@example.test', 84)
+  });
+  assert.equal(valid.response.status, 201);
+  assert.equal(valid.payload.user.city, 'Ростов-на-Дону');
+  assert.equal(valid.payload.user.birthDate, '1992-06-14');
+});
+
 test('profile fields are validated, searchable and editable; post actions enforce ownership', async (t) => {
   const { application, request } = await createTestApplication(t);
   const author = await request('/api/auth/register', {
@@ -259,7 +281,7 @@ test('profile fields are validated, searchable and editable; post actions enforc
   assert.equal(author.payload.user.education, 'Южный федеральный университет');
 
   const viewer = await request('/api/auth/register', {
-    method: 'POST', body: registration('Пётр Тестов', 'petr_t', 'petr@example.test', 71)
+    method: 'POST', body: { ...registration('Пётр Тестов', 'petr_t', 'petr@example.test', 71), city: 'Ростов' }
   });
   assert.equal(viewer.response.status, 201);
   const viewerCookie = cookieFrom(viewer.response);
@@ -268,6 +290,20 @@ test('profile fields are validated, searchable and editable; post actions enforc
     assert.equal(results.response.status, 200);
     assert.deepEqual(results.payload.users.map((user) => user.username), ['maria_k']);
   }
+  for (const [field, value] of [
+    ['firstName', 'МАР'], ['lastName', 'КОВ'], ['username', '@MARIA_K'], ['city', 'РОСТОВ'],
+    ['education', 'ФЕДЕРАЛЬНЫЙ'], ['work', 'ИНЖЕНЕР']
+  ]) {
+    const results = await request(`/api/users?${field}=${encodeURIComponent(value)}`, { cookie: viewerCookie });
+    assert.equal(results.response.status, 200);
+    assert.deepEqual(results.payload.users.map((user) => user.username), ['maria_k'], `structured ${field} filter`);
+  }
+  const longCitySearch = await request('/api/users?city=%D0%A0%D0%BE%D1%81%D1%82%D0%BE%D0%B2-%D0%BD%D0%B0-%D0%94%D0%BE%D0%BD%D1%83', { cookie: authorCookie });
+  assert.deepEqual(longCitySearch.payload.users.map((user) => user.username), ['petr_t']);
+  const combinedFilters = await request('/api/users?firstName=%D0%9C%D0%B0%D1%80&lastName=%D0%9A%D0%BE%D0%B2&work=%D0%B8%D0%BD%D0%B6%D0%B5%D0%BD', { cookie: viewerCookie });
+  assert.deepEqual(combinedFilters.payload.users.map((user) => user.username), ['maria_k']);
+  const unrelatedSurname = await request('/api/users?lastName=%D0%9C%D0%B0%D1%80%D0%B8%D1%8F', { cookie: viewerCookie });
+  assert.deepEqual(unrelatedSurname.payload.users, []);
 
   const updated = await request('/api/profile', {
     cookie: authorCookie, method: 'PATCH', body: {

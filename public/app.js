@@ -41,6 +41,15 @@ const icons = {
   trash: [['path', { d: 'M3 6h18m-2 0-1 14H6L5 6m3 0V4h8v2m-6 4v6m4-6v6' }]]
 };
 
+const FRIEND_FILTERS = [
+  ['firstName', 'Имя', 'Например, Мария'],
+  ['lastName', 'Фамилия', 'Например, Иванова'],
+  ['username', '@username', 'Например, @maria_k'],
+  ['city', 'Город', 'Ростов или Ростов-на-Дону'],
+  ['education', 'Учебное заведение', 'Название или часть'],
+  ['work', 'Место работы', 'Компания или должность']
+];
+
 const state = {
   user: null, privateKey: null, keyBackup: null, hasAccounts: true, authMode: 'login', unlockMode: false,
   pages: {}, activePage: 'chats', currentPeer: null, chatList: [], chatSearch: '', users: [], usersQuery: '', searchTimer: null,
@@ -134,6 +143,82 @@ function textInput(name, placeholder, type = 'text', value = '') {
   const input = el('input'); input.type = type; input.name = name; input.placeholder = placeholder; input.value = value;
   input.autocomplete = type === 'password' ? 'current-password' : 'off'; return input;
 }
+function birthDateField(labelText, initialIso = '', { required = false } = {}) {
+  const field = el('div', 'form-field birth-date-field');
+  append(field, el('span', '', labelText));
+  const control = el('div', 'birth-date-control');
+  const parts = el('div', 'birth-date-parts');
+  const makeSelect = (part, label, placeholder, values) => {
+    const select = el('select'); select.dataset.birthDatePart = part; select.setAttribute('aria-label', label);
+    const blank = el('option', '', placeholder); blank.value = ''; select.append(blank);
+    for (const [value, text] of values) { const option = el('option', '', text); option.value = value; select.append(option); }
+    return select;
+  };
+  const day = makeSelect('day', 'День рождения', 'День', Array.from({ length: 31 }, (_, index) => {
+    const value = String(index + 1).padStart(2, '0'); return [value, value];
+  }));
+  const monthNames = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
+  const month = makeSelect('month', 'Месяц рождения', 'Месяц', monthNames.map((name, index) => [String(index + 1).padStart(2, '0'), name]));
+  const currentYear = new Date().getFullYear();
+  const year = makeSelect('year', 'Год рождения', 'Год', Array.from({ length: currentYear - 1899 }, (_, index) => {
+    const value = String(currentYear - index); return [value, value];
+  }));
+  append(parts, day, month, year);
+  const manual = el('input', 'birth-date-manual'); manual.type = 'text'; manual.name = 'birthDateDisplay';
+  manual.inputMode = 'numeric'; manual.autocomplete = 'bday'; manual.placeholder = 'ДД.ММ.ГГГГ'; manual.maxLength = 10;
+  manual.setAttribute('aria-label', labelText); manual.required = required;
+  const requiredMessage = 'Укажите дату рождения — это поле обязательно для регистрации.';
+  manual.setCustomValidity(required ? requiredMessage : '');
+  const hidden = el('input'); hidden.type = 'hidden'; hidden.name = 'birthDate'; hidden.dataset.role = 'birth-date-value';
+  const hint = el('small', 'birth-date-help', 'Выберите день, месяц и год или введите дату в формате ДД.ММ.ГГГГ.');
+  append(control, parts, manual, hidden, hint); field.append(control);
+
+  const pad = (value) => String(value).padStart(2, '0');
+  const toIso = (dayValue, monthValue, yearValue) => {
+    if (!dayValue || !monthValue || !yearValue) return '';
+    const iso = `${String(yearValue).padStart(4, '0')}-${pad(monthValue)}-${pad(dayValue)}`;
+    const date = new Date(`${iso}T00:00:00.000Z`);
+    if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== iso || iso > new Date().toISOString().slice(0, 10)) return '';
+    return iso;
+  };
+  const showIso = (iso) => {
+    const match = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!match || !toIso(match[3], match[2], match[1])) return false;
+    const [, y, m, d] = match;
+    day.value = d; month.value = m; year.value = String(Number(y));
+    manual.value = `${d}.${m}.${y}`; hidden.value = iso; manual.setCustomValidity('');
+    return true;
+  };
+  const syncFromParts = () => {
+    const iso = toIso(day.value, month.value, year.value);
+    hidden.value = '';
+    if (!iso) {
+      manual.value = '';
+      const hasSelection = Boolean(day.value || month.value || year.value);
+      manual.setCustomValidity(hasSelection ? 'Выберите корректные день, месяц и год не позднее сегодняшнего дня.' : (required ? requiredMessage : ''));
+      return;
+    }
+    showIso(iso);
+  };
+  const syncFromManual = () => {
+    const digits = manual.value.replace(/\D/g, '').slice(0, 8);
+    const display = digits.length > 4 ? `${digits.slice(0, 2)}.${digits.slice(2, 4)}.${digits.slice(4)}`
+      : digits.length > 2 ? `${digits.slice(0, 2)}.${digits.slice(2)}` : digits;
+    manual.value = display;
+    hidden.value = '';
+    if (!digits) {
+      day.value = ''; month.value = ''; year.value = ''; manual.setCustomValidity(required ? requiredMessage : ''); return;
+    }
+    if (digits.length !== 8) { manual.setCustomValidity('Введите дату полностью в формате ДД.ММ.ГГГГ.'); return; }
+    const iso = toIso(digits.slice(0, 2), digits.slice(2, 4), digits.slice(4, 8));
+    if (!iso) { manual.setCustomValidity('Укажите существующую дату не позднее сегодняшнего дня.'); return; }
+    showIso(iso);
+  };
+  for (const select of [day, month, year]) select.addEventListener('change', syncFromParts);
+  manual.addEventListener('input', syncFromManual);
+  if (initialIso) showIso(initialIso);
+  return field;
+}
 function updateError(container, message) {
   const target = container?.querySelector('.auth-error, .inline-error');
   if (target) target.textContent = message || '';
@@ -175,19 +260,22 @@ function showAuth({ mode = 'login', hasAccounts = true, unlock = false, prefillL
     const strength = el('span', 'password-hint', 'Добавьте длину, цифры и разные регистры.'); append(passwordField, meterTrack, strength); passwordField.dataset.strength = 'true';
     const avatarInput = el('input'); avatarInput.type = 'file'; avatarInput.name = 'avatar'; avatarInput.accept = 'image/jpeg,image/png,image/webp'; avatarInput.dataset.role = 'avatar-file';
     const avatarRow = el('div', 'auth-avatar-row'); const preview = el('span', 'avatar-preview'); preview.append(svgIcon('users', 24));
-    append(avatarRow, preview, formField('Фото профиля · необязательно', avatarInput));
-    const optionalProfile = el('details', 'auth-profile-extra');
-    optionalProfile.append(el('summary', '', 'Добавить сведения о себе — необязательно'));
-    const optionalGrid = el('div', 'auth-grid');
-    const city = textInput('city', 'Например, Ростов-на-Дону'); city.maxLength = 100;
-    const birthDate = textInput('birthDate', '', 'date'); birthDate.max = new Date().toISOString().slice(0, 10);
+    append(avatarRow, preview, formField('Фото профиля', avatarInput));
+    const profileSection = el('section', 'auth-profile-section');
+    profileSection.append(el('h2', 'auth-profile-title', 'Анкета'));
+    const profileGrid = el('div', 'auth-grid auth-profile-grid');
+    const city = textInput('city', 'Например, Ростов-на-Дону'); city.maxLength = 100; city.required = true;
+    const cityRequiredMessage = 'Укажите город — это поле обязательно для регистрации.';
+    city.setCustomValidity(cityRequiredMessage);
+    city.addEventListener('input', () => city.setCustomValidity(city.value.trim() ? '' : cityRequiredMessage));
+    const birthDate = birthDateField('Дата рождения', '', { required: true });
     const education = textInput('education', 'Учебное заведение'); education.maxLength = 160;
     const work = textInput('work', 'Компания или должность'); work.maxLength = 160;
     const interests = textInput('interests', 'Например, музыка, путешествия'); interests.maxLength = 240;
     const bio = el('textarea'); bio.name = 'bio'; bio.maxLength = 600; bio.rows = 3; bio.placeholder = 'Коротко расскажите о себе…';
-    optionalGrid.append(formField('Город', city), formField('Дата рождения', birthDate), formField('Образование', education), formField('Работа', work), formField('Интересы', interests));
-    optionalProfile.append(optionalGrid, formField('О себе', bio));
-    form.append(row, formField('Email или логин', login), passwordField, avatarRow, optionalProfile);
+    profileGrid.append(formField('Город', city), birthDate, formField('Образование', education), formField('Работа', work), formField('Интересы', interests), formField('О себе', bio, 'auth-profile-bio'));
+    profileSection.append(profileGrid);
+    form.append(row, formField('Email или логин', login), passwordField, avatarRow, profileSection);
   } else {
     const login = textInput('login', 'Email или никнейм', 'text', prefillLogin); login.autocomplete = 'username'; login.required = true; login.maxLength = 254;
     const password = textInput('password', unlock ? 'Пароль для расшифровки ключа' : 'Пароль', 'password'); password.autocomplete = 'current-password'; password.required = true; password.maxLength = 128;
@@ -296,22 +384,25 @@ async function mountApplication() {
   connectRealtime();
 }
 function buildHeader() {
+  const appHeader = el('div', 'app-header');
   const header = el('header', 'topbar');
   const brand = el('button', 'brand'); brand.type = 'button'; brand.dataset.action = 'navigate'; brand.dataset.page = 'feed';
   const mark = el('span', 'brand-mark'); const svg = document.createElementNS(SVG_NS, 'svg'); svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('fill', 'none'); svg.setAttribute('stroke', 'currentColor'); svg.setAttribute('stroke-width', '2'); svg.setAttribute('stroke-linecap', 'round'); svg.setAttribute('stroke-linejoin', 'round');
   const pulsePath = document.createElementNS(SVG_NS, 'path'); pulsePath.setAttribute('d', icons.pulse[0][1].d); svg.append(pulsePath); mark.append(svg);
-  append(brand, mark, el('span', 'brand-word', 'ПУЛЬС'), el('span', 'brand-caption', 'Люди\nМузыка\nБольше, чем общение'));
-  const nav = el('nav', 'primary-nav'); nav.setAttribute('aria-label', 'Разделы Пульса');
-  for (const page of pages.filter((key) => key !== 'profile')) {
-    const tab = el('button', `nav-tab ${page === state.activePage ? 'active' : ''}`, labels[page]); tab.type = 'button'; tab.dataset.action = 'navigate'; tab.dataset.page = page; tab.dataset.nav = page; nav.append(tab);
-  }
+  append(brand, mark, el('span', 'brand-word', 'ПУЛЬС'), el('span', 'brand-caption', 'Люди · Музыка · Больше, чем общение'));
   const actions = el('div', 'header-actions');
   const searchLabel = el('label', 'global-search'); searchLabel.append(svgIcon('search', 17));
   const search = el('input'); search.type = 'search'; search.placeholder = 'Поиск по Пульсу…'; search.autocomplete = 'off'; search.setAttribute('aria-label', 'Поиск по Пульсу'); search.dataset.role = 'global-search'; searchLabel.append(search);
   const notifications = iconButton('notifications', 'bell', 'Уведомления'); notifications.classList.add('notification-button');
   const profile = el('button', 'profile-trigger'); profile.type = 'button'; profile.dataset.action = 'navigate'; profile.dataset.page = 'profile';
   append(profile, avatar(state.user, 'small'), (() => { const copy = el('span', 'profile-trigger-copy'); append(copy, el('strong', '', state.user.fullName), `@${state.user.username}`); return copy; })());
-  append(actions, searchLabel, notifications, profile); append(header, brand, nav, actions); return header;
+  append(actions, searchLabel, notifications, profile); append(header, brand, actions);
+  const nav = el('nav', 'primary-nav'); nav.setAttribute('aria-label', 'Разделы Пульса');
+  for (const page of pages.filter((key) => key !== 'profile')) {
+    const tab = el('button', `nav-tab ${page === state.activePage ? 'active' : ''}`, labels[page]); tab.type = 'button'; tab.dataset.action = 'navigate'; tab.dataset.page = page; tab.dataset.nav = page; nav.append(tab);
+  }
+  appHeader.append(header, nav);
+  return appHeader;
 }
 function updateHeaderUser() {
   const header = document.querySelector('.topbar'); if (!header) return;
@@ -351,7 +442,7 @@ async function refreshPage(name) {
   try {
     if (name === 'feed') await loadPosts(false);
     else if (name === 'chats') await refreshChats();
-    else if (name === 'friends') await loadPeople(searchValue('friends'));
+    else if (name === 'friends') await loadPeople(readPeopleFilters());
     else if (name === 'music') await loadTracks();
     else if (name === 'clips') await loadClips();
     else if (name === 'profile') await loadProfile();
@@ -370,9 +461,16 @@ function showPageError(name, message) {
 function clearPageError(name) {
   state.pageParts[name]?.content.querySelector('[data-role="page-error"]')?.remove();
 }
-function searchValue(name) {
-  const input = name === 'friends' ? document.querySelector('[data-role="friends-search"]') : document.querySelector('[data-role="global-search"]');
-  return input?.value?.trim() || '';
+function searchValue() {
+  return document.querySelector('[data-role="global-search"]')?.value?.trim() || '';
+}
+function readPeopleFilters() {
+  return Object.fromEntries(FRIEND_FILTERS.map(([key]) => [
+    key, document.querySelector(`[data-role="friends-filter"][data-filter="${key}"]`)?.value?.trim() || ''
+  ]));
+}
+function describePeopleFilters(filters) {
+  return FRIEND_FILTERS.filter(([key]) => filters[key]).map(([key, label]) => `${label}: ${filters[key]}`).join(' · ');
 }
 
 /* Feed */
@@ -420,17 +518,17 @@ function renderPostCard(post) {
   const more = iconButton('post-more', 'more', 'Действия с записью'); more.dataset.id = post.id;
   more.setAttribute('aria-haspopup', 'menu');
   more.setAttribute('aria-expanded', String(state.openPostMenuId === post.id));
-  append(head, author, more); card.append(head);
-  if (state.openPostMenuId === post.id) card.append(renderPostMenu(post));
+  append(head, author, more);
+  if (state.openPostMenuId === post.id) head.append(renderPostMenu(post));
+  card.append(head);
   if (post.content) card.append(el('p', 'post-content', post.content));
   const imageUrl = safeMedia(post.mediaUrl);
   if (imageUrl) { const image = el('img', 'post-media'); image.src = imageUrl; image.alt = 'Фото в публикации'; image.loading = 'lazy'; card.append(image); }
   const controls = el('div', 'post-controls');
   const like = el('button', `post-like ${post.liked ? 'liked' : ''}`); like.type = 'button'; like.dataset.action = 'like-post'; like.dataset.id = post.id; append(like, svgIcon('heart', 16), el('span', '', String(post.likes || 0)));
-  const comments = el('button', ''); comments.type = 'button'; comments.dataset.action = 'toggle-post-comments'; comments.dataset.id = post.id; append(comments, svgIcon('comment', 16), el('span', '', `Комментарии · ${(post.comments || []).length}`));
+  const comments = el('button', ''); comments.type = 'button'; comments.dataset.action = 'focus-post-comment'; comments.dataset.id = post.id; append(comments, svgIcon('comment', 16), el('span', '', `Комментарии · ${(post.comments || []).length}`));
   const share = el('button', ''); share.type = 'button'; share.dataset.action = 'share-post'; share.dataset.id = post.id; append(share, svgIcon('send', 15), el('span', '', 'Поделиться'));
-  controls.append(like, comments, share); card.append(controls);
-  if (state.expandedPostId === post.id) card.append(renderComments(post));
+  controls.append(like, comments, share); card.append(controls, renderComments(post));
   return card;
 }
 function renderPostMenu(post) {
@@ -473,9 +571,14 @@ async function publishPost(form) {
   const submit = form.querySelector('[type="submit"]'); submit.disabled = true;
   try {
     if (draft) mediaId = (await uploadDraft(draft, 'image')).id;
-    await api('/api/posts', { method: 'POST', body: { content, mediaId } });
+    const { post } = await api('/api/posts', { method: 'POST', body: { content, mediaId } });
     if (draft) { disposeDraft(draft); state.postDraft = null; }
-    closeModal(); await loadPosts(false); toast('Запись опубликована.');
+    state.profilePosts = [post, ...(state.profilePosts || []).filter((item) => item.id !== post.id)];
+    state.posts = [post, ...state.posts.filter((item) => item.id !== post.id)];
+    closeModal();
+    if (state.activePage === 'profile') renderProfile();
+    if (state.activePage === 'feed') renderPostList(state.pageParts.feed.content.querySelector('[data-role="post-list"]'), state.posts);
+    toast('Запись опубликована.');
   } catch (error) { updateError(form, error.message); submit.disabled = false; }
 }
 function openShareModal(post) {
@@ -774,20 +877,39 @@ async function sendChatMessage(text, file = null, fileKind = 'image') {
 /* People search */
 function buildFriendsPage(base) {
   const toolbar = el('div', 'friends-toolbar');
-  const search = el('label', 'search-field'); search.append(svgIcon('search', 16));
-  const input = el('input'); input.type = 'search'; input.placeholder = 'Имя, ник, город, учёба или работа…'; input.dataset.role = 'friends-search'; search.append(input);
-  toolbar.append(search, actionButton('Обновить список', 'refresh-people', 'users', 'secondary-button'));
+  const filters = el('div', 'friends-filter-grid');
+  for (const [key, labelText, placeholder] of FRIEND_FILTERS) {
+    const field = el('label', 'friend-filter'); field.append(el('span', '', labelText));
+    const input = el('input'); input.type = 'search'; input.placeholder = placeholder; input.dataset.role = 'friends-filter'; input.dataset.filter = key;
+    input.setAttribute('aria-label', `Фильтр: ${labelText}`); input.autocomplete = 'off';
+    field.append(input); filters.append(field);
+  }
+  const refresh = actionButton('Обновить список', 'refresh-people', 'users', 'secondary-button');
+  toolbar.append(filters, refresh);
   const results = el('div', 'friends-grid'); results.dataset.role = 'people-results'; append(base.content, toolbar, results); base.peopleResults = results;
 }
-async function loadPeople(query = '') {
-  const { users } = await api(`/api/users?q=${encodeURIComponent(query)}`);
+async function loadPeople(criteria = readPeopleFilters()) {
+  const params = new URLSearchParams();
+  let queryLabel = '';
+  if (typeof criteria === 'string') {
+    const query = criteria.trim(); if (query) params.set('q', query);
+    queryLabel = query;
+  } else {
+    for (const [key] of FRIEND_FILTERS) {
+      const value = String(criteria?.[key] || '').trim();
+      if (value) params.set(key, value);
+    }
+    queryLabel = describePeopleFilters(criteria || {});
+  }
+  const suffix = params.size ? `?${params.toString()}` : '';
+  const { users } = await api(`/api/users${suffix}`);
   clearPageError('friends');
-  state.usersQuery = query.trim(); state.users = users || []; renderPeople();
+  state.usersQuery = queryLabel; state.users = users || []; renderPeople();
 }
 function renderPeople() {
   const container = state.pageParts.friends?.peopleResults; if (!container) return;
   if (!state.users.length) {
-    const query = state.usersQuery || searchValue('friends');
+    const query = state.usersQuery || describePeopleFilters(readPeopleFilters()) || searchValue();
     container.replaceChildren(emptyState(
       'users', query ? 'Совпадений пока нет' : 'Пока здесь только вы',
       query ? 'Измените запрос или очистите поиск. Для теста диалога используйте другой браузер или профиль.' : 'Ищите по имени, @никнейму, городу, учёбе или работе. Для теста диалога откройте второй аккаунт в другом браузере или профиле.',
@@ -976,14 +1098,14 @@ function openEditProfileModal() {
   avatarRow.append(preview, avatarCopy, file);
   const grid = el('div', 'profile-edit-grid');
   const city = textInput('city', 'Ваш город', 'text', profile.city || ''); city.maxLength = 100;
-  const birthDate = textInput('birthDate', '', 'date', profile.birthDate || ''); birthDate.max = new Date().toISOString().slice(0, 10);
+  const birthDate = birthDateField('Дата рождения', profile.birthDate || '', { required: false });
   const education = textInput('education', 'Учебное заведение', 'text', profile.education || ''); education.maxLength = 160;
   const work = textInput('work', 'Место работы или должность', 'text', profile.work || ''); work.maxLength = 160;
   const interests = textInput('interests', 'Например, музыка, бег, путешествия', 'text', profile.interests || ''); interests.maxLength = 240;
   const status = textInput('status', 'Короткая строка о настроении', 'text', profile.status || ''); status.maxLength = 160;
   const bio = el('textarea'); bio.name = 'bio'; bio.maxLength = 600; bio.rows = 4; bio.placeholder = 'Расскажите о себе…'; bio.value = profile.bio || '';
   append(grid,
-    formField('Город', city), formField('Дата рождения', birthDate),
+    formField('Город', city), birthDate,
     formField('Образование', education), formField('Работа', work),
     formField('Интересы', interests), formField('Статус', status),
     formField('О себе', bio, 'profile-bio-field')
@@ -1117,16 +1239,16 @@ root.addEventListener('click', async (event) => {
     else if (action === 'report-post') { state.openPostMenuId = null; renderActivePosts(); openReportPostModal(target.dataset.id); }
     else if (action === 'hide-post') await hidePost(target.dataset.id);
     else if (action === 'open-peer') { state.chatSearch = ''; switchPage('chats'); await openConversation(target.dataset.id); }
-    else if (action === 'refresh-people') await loadPeople(searchValue('friends'));
+    else if (action === 'refresh-people') await loadPeople(readPeopleFilters());
     else if (action === 'clear-friends-search') {
-      const localSearch = document.querySelector('[data-role="friends-search"]'); if (localSearch) localSearch.value = '';
+      document.querySelectorAll('[data-role="friends-filter"]').forEach((input) => { input.value = ''; });
       const globalSearch = document.querySelector('[data-role="global-search"]'); if (globalSearch) globalSearch.value = '';
-      await loadPeople('');
+      await loadPeople(readPeopleFilters());
     }
     else if (action === 'choose-message-image') document.querySelector('[data-role="message-image-file"]')?.click();
     else if (action === 'start-recording') await toggleRecording();
     else if (action === 'like-post') await togglePostLike(target.dataset.id);
-    else if (action === 'toggle-post-comments') { state.expandedPostId = state.expandedPostId === target.dataset.id ? null : target.dataset.id; renderActivePosts(); }
+    else if (action === 'focus-post-comment') target.closest('.post-card')?.querySelector('.comment-form input')?.focus();
     else if (action === 'share-post') { const post = activePosts().find((item) => item.id === target.dataset.id); if (post) openShareModal(post); }
     else if (action === 'share-to-peer') { const post = state.modal?.post; const peerId = target.dataset.id; closeModal(); switchPage('chats'); await openConversation(peerId); if (post) await sendChatMessage(`Поделился записью: ${post.content || 'посмотрите фото в ленте'}`); }
     else if (action === 'choose-track') document.querySelector('[data-role="track-file"]')?.click();
@@ -1175,9 +1297,9 @@ root.addEventListener('input', (event) => {
     clearTimeout(state.searchTimer);
     state.searchTimer = setTimeout(() => applyGlobalSearch(target.value), 220);
   }
-  if (target.matches('[data-role="friends-search"]')) {
+  if (target.matches('[data-role="friends-filter"]')) {
     clearTimeout(state.searchTimer);
-    state.searchTimer = setTimeout(() => loadPeople(target.value.trim()).catch((error) => showPageError('friends', error.message)), 220);
+    state.searchTimer = setTimeout(() => loadPeople(readPeopleFilters()).catch((error) => showPageError('friends', error.message)), 220);
   }
   if (target.matches('[data-role="chat-search"]')) { state.chatSearch = target.value; renderChatList(); }
   if (target.matches('[data-role="message-input"]') && state.socket && state.currentPeer) {

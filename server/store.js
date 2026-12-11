@@ -292,15 +292,31 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
       const row = db.prepare('SELECT kind,is_encrypted FROM media WHERE id=? AND owner_id=?').get(mediaId, userId);
       return Boolean(row && row.kind === kind && (allowEncrypted || !row.is_encrypted));
     },
-    searchUsers(query, exceptId, onlineSet) {
-      const q = foldSearch(String(query || '').slice(0, 80));
-      const rows = q
-        ? db.prepare(`SELECT id,full_name,username,public_key,avatar_media_id,status,bio,city,birth_date,education,work,interests,created_at FROM users
-            WHERE id<>? AND instr(search_text,?)>0
-            ORDER BY full_name COLLATE NOCASE LIMIT 40`).all(exceptId, q)
-        : db.prepare(`SELECT id,full_name,username,public_key,avatar_media_id,status,bio,city,birth_date,education,work,interests,created_at FROM users
-            WHERE id<>? ORDER BY created_at DESC LIMIT 40`).all(exceptId);
-      return rows.map((row) => publicUser(row, onlineSet.has(row.id)));
+    searchUsers(criteria, exceptId, onlineSet) {
+      const isGenericQuery = typeof criteria === 'string';
+      const filters = isGenericQuery ? { q: criteria } : (criteria || {});
+      const normalized = Object.fromEntries(Object.entries(filters).map(([key, value]) => [
+        key, foldSearch(String(value || '').replace(/^@/, '').slice(0, 80))
+      ]));
+      const activeFilters = Object.entries(normalized).filter(([, value]) => value);
+      const rows = db.prepare(`SELECT id,full_name,username,search_text,public_key,avatar_media_id,status,bio,city,birth_date,education,work,interests,created_at
+        FROM users WHERE id<>? ORDER BY full_name COLLATE NOCASE`).all(exceptId);
+      const includes = (value, query) => foldSearch(value).includes(query);
+      const matches = rows.filter((row) => activeFilters.every(([key, query]) => {
+        if (key === 'q') return includes(row.search_text, query);
+        if (key === 'firstName') return includes(row.full_name.trim().split(/\s+/)[0] || '', query);
+        if (key === 'lastName') return includes(row.full_name.trim().split(/\s+/).at(-1) || '', query);
+        if (key === 'username') return includes(row.username, query);
+        if (key === 'city') {
+          const city = foldSearch(row.city);
+          return Boolean(city) && (city.includes(query) || query.includes(city));
+        }
+        if (key === 'education') return includes(row.education, query);
+        if (key === 'work') return includes(row.work, query);
+        return true;
+      }));
+      const limited = activeFilters.length ? matches.slice(0, 40) : matches.sort((a, b) => b.created_at - a.created_at).slice(0, 40);
+      return limited.map((row) => publicUser(row, onlineSet.has(row.id)));
     },
     listChats(userId, onlineSet) {
       const peers = db.prepare(`SELECT CASE WHEN sender_id=? THEN recipient_id ELSE sender_id END AS peer_id, MAX(created_at) AS last_at

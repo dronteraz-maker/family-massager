@@ -243,7 +243,12 @@ function createApplication(options = {}) {
   });
 
   app.get('/api/users', requireAuth, (req, res) => {
-    res.json({ users: store.searchUsers(req.query.q, req.user.id, onlineSet) });
+    const filters = {};
+    for (const key of ['firstName', 'lastName', 'username', 'city', 'education', 'work']) {
+      if (typeof req.query[key] === 'string') filters[key] = req.query[key];
+    }
+    const criteria = Object.values(filters).some((value) => value.trim()) ? filters : String(req.query.q || '');
+    res.json({ users: store.searchUsers(criteria, req.user.id, onlineSet) });
   });
   app.get('/api/users/:id', requireAuth, (req, res) => {
     const user = store.getProfile(req.params.id, onlineSet.has(req.params.id));
