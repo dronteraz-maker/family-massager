@@ -8,7 +8,7 @@ const { Server } = require('socket.io');
 const { createStore } = require('./server/store');
 const {
   hashPassword, hashPasswordAsync, verifyPasswordAsync, sha256, createSessionToken, parseCookies,
-  normalizeLogin, validateRegistration, validateMessageEnvelope, SESSION_TTL_MS
+  normalizeLogin, validateProfileFields, validateRegistration, validateMessageEnvelope, SESSION_TTL_MS
 } = require('./server/security');
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -202,7 +202,9 @@ function createApplication(options = {}) {
       const user = store.createAccount({
         fullName: input.fullName, username: input.username, login: input.login,
         passwordSalt: passwordRecord.salt, passwordHash: passwordRecord.hash, passwordIterations: passwordRecord.iterations,
-        publicKey: input.publicKey, keyBackup: input.keyBackup, avatar
+        publicKey: input.publicKey, keyBackup: input.keyBackup, avatar,
+        bio: input.bio, city: input.city, birthDate: input.birthDate,
+        education: input.education, work: input.work, interests: input.interests
       });
       const token = createSessionToken();
       store.createSession(user.id, token);
@@ -249,9 +251,12 @@ function createApplication(options = {}) {
     res.json({ user });
   });
   app.patch('/api/profile', requireAuth, (req, res) => {
-    const updates = {};
+    let updates;
+    try { updates = validateProfileFields(req.body || {}, { partial: true }); }
+    catch (error) { return jsonError(res, 400, error.message, 'INVALID_PROFILE'); }
     if (Object.hasOwn(req.body || {}, 'status')) {
-      const status = String(req.body.status || '').trim();
+      if (typeof req.body.status !== 'string') return jsonError(res, 400, 'Статус должен быть текстом.', 'INVALID_STATUS');
+      const status = req.body.status.trim();
       if (status.length > 160) return jsonError(res, 400, 'Статус должен быть короче 160 символов.', 'INVALID_STATUS');
       updates.status = status;
     }
@@ -261,11 +266,8 @@ function createApplication(options = {}) {
       updates.avatarMediaId = id || null;
     }
     if (!Object.keys(updates).length) return jsonError(res, 400, 'Нет изменений профиля.', 'EMPTY_UPDATE');
-    if (updates.avatarMediaId === null) {
-      store.db.prepare('UPDATE users SET avatar_media_id=NULL WHERE id=?').run(req.user.id);
-      delete updates.avatarMediaId;
-    }
-    const user = Object.keys(updates).length ? store.updateProfile(req.user.id, updates) : store.getProfile(req.user.id, onlineSet.has(req.user.id));
+    const user = store.updateProfile(req.user.id, updates);
+    if (user) user.online = onlineSet.has(req.user.id);
     res.json({ user });
   });
 
@@ -332,6 +334,42 @@ function createApplication(options = {}) {
     if (mediaId && !ensurePublicMedia(req, res, mediaId, 'image')) return;
     const post = store.createPost({ authorId: req.user.id, content, mediaId });
     res.status(201).json({ post });
+  });
+  app.patch('/api/posts/:id', requireAuth, (req, res) => {
+    const current = store.getPost(req.params.id, req.user.id);
+    if (!current) return jsonError(res, 404, 'Запись не найдена.', 'POST_NOT_FOUND');
+    if (current.author.id !== req.user.id) return jsonError(res, 403, 'Редактировать можно только свою запись.', 'POST_FORBIDDEN');
+    if (typeof req.body?.content !== 'string') return jsonError(res, 400, 'Текст записи должен быть строкой.', 'INVALID_POST');
+    const content = req.body.content.trim();
+    if (content.length > 4000) return jsonError(res, 400, 'Запись должна быть короче 4000 символов.', 'POST_TOO_LONG');
+    if (!content && !current.mediaUrl) return jsonError(res, 400, 'Добавьте текст или фотографию.', 'EMPTY_POST');
+    const post = store.updatePost(req.params.id, req.user.id, content);
+    if (!post) return jsonError(res, 404, 'Запись не найдена.', 'POST_NOT_FOUND');
+    post.comments = store.listComments(post.id);
+    res.json({ post });
+  });
+  app.delete('/api/posts/:id', requireAuth, (req, res) => {
+    const post = store.getPost(req.params.id, req.user.id);
+    if (!post) return jsonError(res, 404, 'Запись не найдена.', 'POST_NOT_FOUND');
+    if (post.author.id !== req.user.id) return jsonError(res, 403, 'Удалить можно только свою запись.', 'POST_FORBIDDEN');
+    if (!store.deletePost(req.params.id, req.user.id)) return jsonError(res, 404, 'Запись не найдена.', 'POST_NOT_FOUND');
+    res.json({ deleted: true, id: req.params.id });
+  });
+  app.post('/api/posts/:id/hide', requireAuth, (req, res) => {
+    const post = store.getPost(req.params.id, req.user.id);
+    if (!post) return jsonError(res, 404, 'Запись не найдена.', 'POST_NOT_FOUND');
+    if (post.author.id === req.user.id) return jsonError(res, 400, 'Свою запись нельзя скрыть из ленты.', 'CANNOT_HIDE_OWN_POST');
+    store.hidePost(req.params.id, req.user.id);
+    res.json({ hidden: true });
+  });
+  app.post('/api/posts/:id/report', requireAuth, (req, res) => {
+    const post = store.getPost(req.params.id, req.user.id);
+    if (!post) return jsonError(res, 404, 'Запись не найдена.', 'POST_NOT_FOUND');
+    if (post.author.id === req.user.id) return jsonError(res, 400, 'Нельзя пожаловаться на свою запись.', 'CANNOT_REPORT_OWN_POST');
+    const rawReason = req.body?.reason ?? '';
+    if (typeof rawReason !== 'string' || rawReason.trim().length > 300) return jsonError(res, 400, 'Комментарий к жалобе должен быть короче 300 символов.', 'INVALID_REPORT');
+    const reported = store.reportPost(req.params.id, req.user.id, rawReason.trim());
+    res.status(reported ? 201 : 200).json({ reported: true, duplicate: !reported });
   });
   app.post('/api/posts/:id/like', requireAuth, (req, res) => {
     if (!store.getPost(req.params.id, req.user.id)) return jsonError(res, 404, 'Запись не найдена.', 'POST_NOT_FOUND');

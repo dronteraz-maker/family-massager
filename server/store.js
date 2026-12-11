@@ -9,6 +9,13 @@ const { sha256, SESSION_TTL_MS } = require('./security');
 function foldSearch(value) {
   return String(value || '').normalize('NFKC').toLocaleLowerCase('ru-RU').trim();
 }
+function userSearchText(user) {
+  const username = user.username || '';
+  return foldSearch([
+    user.fullName ?? user.full_name, username, username ? `@${username}` : '', user.bio,
+    user.city, user.education, user.work, user.interests
+  ].filter(Boolean).join(' '));
+}
 
 function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite')) {
   if (filename !== ':memory:') {
@@ -57,6 +64,12 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
       key_backup TEXT NOT NULL,
       avatar_media_id TEXT,
       status TEXT NOT NULL DEFAULT '',
+      bio TEXT NOT NULL DEFAULT '',
+      city TEXT NOT NULL DEFAULT '',
+      birth_date TEXT NOT NULL DEFAULT '',
+      education TEXT NOT NULL DEFAULT '',
+      work TEXT NOT NULL DEFAULT '',
+      interests TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL,
       FOREIGN KEY(avatar_media_id) REFERENCES media(id) ON DELETE SET NULL
     );
@@ -97,6 +110,23 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
       PRIMARY KEY(post_id, user_id),
       FOREIGN KEY(post_id) REFERENCES posts(id) ON DELETE CASCADE,
       FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS hidden_posts (
+      post_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY(post_id, user_id),
+      FOREIGN KEY(post_id) REFERENCES posts(id) ON DELETE CASCADE,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS post_reports (
+      post_id TEXT NOT NULL,
+      reporter_id TEXT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY(post_id, reporter_id),
+      FOREIGN KEY(post_id) REFERENCES posts(id) ON DELETE CASCADE,
+      FOREIGN KEY(reporter_id) REFERENCES users(id) ON DELETE CASCADE
     );
     CREATE TABLE IF NOT EXISTS comments (
       id TEXT PRIMARY KEY,
@@ -153,18 +183,29 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
     );
   `);
 
-  const userColumns = db.prepare('PRAGMA table_info(users)').all();
-  if (!userColumns.some((column) => column.name === 'search_text')) db.exec("ALTER TABLE users ADD COLUMN search_text TEXT NOT NULL DEFAULT ''");
-  const legacyUsers = db.prepare("SELECT id,full_name,username FROM users WHERE search_text = ''").all();
+  const userColumns = new Set(db.prepare('PRAGMA table_info(users)').all().map((column) => column.name));
+  const migrations = [
+    ['search_text', "TEXT NOT NULL DEFAULT ''"],
+    ['bio', "TEXT NOT NULL DEFAULT ''"],
+    ['city', "TEXT NOT NULL DEFAULT ''"],
+    ['birth_date', "TEXT NOT NULL DEFAULT ''"],
+    ['education', "TEXT NOT NULL DEFAULT ''"],
+    ['work', "TEXT NOT NULL DEFAULT ''"],
+    ['interests', "TEXT NOT NULL DEFAULT ''"]
+  ];
+  for (const [column, definition] of migrations) {
+    if (!userColumns.has(column)) db.exec(`ALTER TABLE users ADD COLUMN ${column} ${definition}`);
+  }
+  const legacyUsers = db.prepare(`SELECT id,full_name,username,bio,city,education,work,interests FROM users WHERE COALESCE(search_text,'') = ''`).all();
   if (legacyUsers.length) {
     const updateSearchText = db.prepare('UPDATE users SET search_text=? WHERE id=?');
     inTransaction(() => {
-      for (const row of legacyUsers) updateSearchText.run(foldSearch(`${row.full_name} ${row.username}`), row.id);
+      for (const row of legacyUsers) updateSearchText.run(userSearchText(row), row.id);
     });
   }
 
   const selectUser = db.prepare('SELECT * FROM users WHERE id = ?');
-  const selectProfile = db.prepare(`SELECT u.id,u.full_name,u.username,u.public_key,u.avatar_media_id,u.status,u.created_at FROM users u WHERE u.id = ?`);
+  const selectProfile = db.prepare(`SELECT u.id,u.full_name,u.username,u.public_key,u.avatar_media_id,u.status,u.bio,u.city,u.birth_date,u.education,u.work,u.interests,u.created_at FROM users u WHERE u.id = ?`);
   const mediaUrl = (id) => id ? `/api/media/${encodeURIComponent(id)}` : null;
   function publicUser(row, isOnline = false) {
     if (!row) return null;
@@ -173,6 +214,8 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
     return {
       id: row.id, fullName: row.full_name, username: row.username,
       publicKey, avatarUrl: mediaUrl(row.avatar_media_id), status: row.status || '',
+      bio: row.bio || '', city: row.city || '', birthDate: row.birth_date || '',
+      education: row.education || '', work: row.work || '', interests: row.interests || '',
       createdAt: row.created_at, online: Boolean(isOnline)
     };
   }
@@ -192,8 +235,13 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
         if (collision) {
           const error = new Error('Этот никнейм или логин уже занят.'); error.code = 'ACCOUNT_IDENTIFIER_CONFLICT'; throw error;
         }
-        db.prepare(`INSERT INTO users(id,full_name,username,search_text,login,password_salt,password_hash,password_iterations,public_key,key_backup,created_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(id, account.fullName, account.username, foldSearch(`${account.fullName} ${account.username}`), account.login, account.passwordSalt, account.passwordHash, account.passwordIterations, account.publicKey, account.keyBackup, createdAt);
+        db.prepare(`INSERT INTO users(id,full_name,username,search_text,login,password_salt,password_hash,password_iterations,public_key,key_backup,bio,city,birth_date,education,work,interests,created_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+          id, account.fullName, account.username, userSearchText(account), account.login,
+          account.passwordSalt, account.passwordHash, account.passwordIterations,
+          account.publicKey, account.keyBackup, account.bio || '', account.city || '', account.birthDate || '',
+          account.education || '', account.work || '', account.interests || '', createdAt
+        );
         if (account.avatar) {
           const avatarId = randomUUID();
           db.prepare(`INSERT INTO media(id,owner_id,kind,mime,original_name,is_public,is_encrypted,data,created_at)
@@ -216,10 +264,28 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
     },
     deleteSession(token) { if (token) db.prepare('DELETE FROM sessions WHERE token_hash=?').run(sha256(token)); },
     deleteExpiredSessions() { db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(Date.now()); },
-    updateProfile(userId, { status, avatarMediaId }) {
-      if (status !== undefined && avatarMediaId !== undefined) db.prepare('UPDATE users SET status=?,avatar_media_id=? WHERE id=?').run(status, avatarMediaId, userId);
-      else if (status !== undefined) db.prepare('UPDATE users SET status=? WHERE id=?').run(status, userId);
-      else if (avatarMediaId !== undefined) db.prepare('UPDATE users SET avatar_media_id=? WHERE id=?').run(avatarMediaId, userId);
+    updateProfile(userId, updates = {}) {
+      const current = selectUser.get(userId);
+      if (!current) return null;
+      const columns = {
+        status: 'status', avatarMediaId: 'avatar_media_id', bio: 'bio', city: 'city',
+        birthDate: 'birth_date', education: 'education', work: 'work', interests: 'interests'
+      };
+      const assignments = [];
+      const values = [];
+      for (const [key, column] of Object.entries(columns)) {
+        if (!Object.hasOwn(updates, key)) continue;
+        assignments.push(`${column}=?`); values.push(updates[key]);
+      }
+      if (!assignments.length) return getProfile(userId);
+      const searchableProfile = {
+        full_name: current.full_name, username: current.username,
+        bio: updates.bio ?? current.bio, city: updates.city ?? current.city,
+        education: updates.education ?? current.education, work: updates.work ?? current.work,
+        interests: updates.interests ?? current.interests
+      };
+      assignments.push('search_text=?'); values.push(userSearchText(searchableProfile), userId);
+      db.prepare(`UPDATE users SET ${assignments.join(',')} WHERE id=?`).run(...values);
       return getProfile(userId);
     },
     userOwnsMedia(userId, mediaId, kind, allowEncrypted = false) {
@@ -229,10 +295,10 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
     searchUsers(query, exceptId, onlineSet) {
       const q = foldSearch(String(query || '').slice(0, 80));
       const rows = q
-        ? db.prepare(`SELECT id,full_name,username,public_key,avatar_media_id,status,created_at FROM users
+        ? db.prepare(`SELECT id,full_name,username,public_key,avatar_media_id,status,bio,city,birth_date,education,work,interests,created_at FROM users
             WHERE id<>? AND instr(search_text,?)>0
             ORDER BY full_name COLLATE NOCASE LIMIT 40`).all(exceptId, q)
-        : db.prepare(`SELECT id,full_name,username,public_key,avatar_media_id,status,created_at FROM users
+        : db.prepare(`SELECT id,full_name,username,public_key,avatar_media_id,status,bio,city,birth_date,education,work,interests,created_at FROM users
             WHERE id<>? ORDER BY created_at DESC LIMIT 40`).all(exceptId);
       return rows.map((row) => publicUser(row, onlineSet.has(row.id)));
     },
@@ -293,8 +359,41 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
         : db.prepare(`SELECT p.id,p.content,p.media_id,p.created_at,u.id AS author_id,u.full_name,u.username,u.avatar_media_id,u.status,
             (SELECT COUNT(*) FROM post_likes l WHERE l.post_id=p.id) AS like_count,
             EXISTS(SELECT 1 FROM post_likes l WHERE l.post_id=p.id AND l.user_id=?) AS liked
-          FROM posts p JOIN users u ON u.id=p.author_id ORDER BY p.created_at DESC LIMIT 100`).all(viewerId);
+          FROM posts p JOIN users u ON u.id=p.author_id
+          WHERE NOT EXISTS (SELECT 1 FROM hidden_posts h WHERE h.post_id=p.id AND h.user_id=?)
+          ORDER BY p.created_at DESC LIMIT 100`).all(viewerId, viewerId);
       return rows.map((row) => postToJson(row, viewerId));
+    },
+    updatePost(postId, authorId, content) {
+      const post = db.prepare('SELECT id FROM posts WHERE id=? AND author_id=?').get(postId, authorId);
+      if (!post) return null;
+      db.prepare('UPDATE posts SET content=? WHERE id=? AND author_id=?').run(content, postId, authorId);
+      return methods.getPost(postId, authorId);
+    },
+    deletePost(postId, authorId) {
+      return inTransaction(() => {
+        const post = db.prepare('SELECT media_id FROM posts WHERE id=? AND author_id=?').get(postId, authorId);
+        if (!post) return false;
+        db.prepare('DELETE FROM posts WHERE id=? AND author_id=?').run(postId, authorId);
+        if (post.media_id) {
+          const references = db.prepare(`SELECT
+            EXISTS(SELECT 1 FROM users WHERE avatar_media_id=?) AS avatar,
+            EXISTS(SELECT 1 FROM posts WHERE media_id=?) AS post,
+            EXISTS(SELECT 1 FROM tracks WHERE media_id=?) AS track,
+            EXISTS(SELECT 1 FROM clips WHERE media_id=?) AS clip,
+            EXISTS(SELECT 1 FROM messages WHERE attachment_id=?) AS message`).get(
+            post.media_id, post.media_id, post.media_id, post.media_id, post.media_id
+          );
+          if (!Object.values(references).some(Boolean)) db.prepare('DELETE FROM media WHERE id=?').run(post.media_id);
+        }
+        return true;
+      });
+    },
+    hidePost(postId, userId) {
+      return db.prepare('INSERT OR IGNORE INTO hidden_posts(post_id,user_id,created_at) VALUES(?,?,?)').run(postId, userId, Date.now()).changes > 0;
+    },
+    reportPost(postId, reporterId, reason) {
+      return db.prepare('INSERT OR IGNORE INTO post_reports(post_id,reporter_id,reason,created_at) VALUES(?,?,?,?)').run(postId, reporterId, reason, Date.now()).changes > 0;
     },
     togglePostLike(postId, userId) {
       const exists = db.prepare('SELECT 1 FROM post_likes WHERE post_id=? AND user_id=?').get(postId, userId);

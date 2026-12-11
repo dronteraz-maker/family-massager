@@ -69,6 +69,28 @@ function normalizeLogin(value) {
   return String(value || '').trim().toLocaleLowerCase('en-US');
 }
 
+const PROFILE_FIELD_LIMITS = Object.freeze({
+  bio: 600, city: 100, birthDate: 10, education: 160, work: 160, interests: 240
+});
+function validateProfileFields(input = {}, { partial = false } = {}) {
+  const fields = {};
+  for (const [key, maxLength] of Object.entries(PROFILE_FIELD_LIMITS)) {
+    if (partial && !Object.hasOwn(input, key)) continue;
+    const raw = input[key];
+    if (raw !== undefined && typeof raw !== 'string') throw new Error('Поля анкеты должны быть текстовыми.');
+    const value = (raw ?? '').normalize('NFC').replace(/\r\n?/g, '\n').trim();
+    if (value.length > maxLength) throw new Error(`Поле «${key}» должно содержать не более ${maxLength} символов.`);
+    if (key === 'birthDate' && value) {
+      const parsed = new Date(`${value}T00:00:00.000Z`);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value || value > new Date().toISOString().slice(0, 10)) {
+        throw new Error('Укажите корректную дату рождения не позднее сегодняшнего дня.');
+      }
+    }
+    fields[key] = value;
+  }
+  return fields;
+}
+
 function validateRegistration(input = {}) {
   const fullName = String(input.fullName || '').trim().replace(/\s+/g, ' ');
   const username = String(input.username || '').trim().replace(/^@/, '').toLocaleLowerCase('en-US');
@@ -82,7 +104,7 @@ function validateRegistration(input = {}) {
 
   const publicKey = validatePublicKey(input.publicKey);
   const keyBackup = validateKeyBackup(input.keyBackup);
-  return { fullName, username, login, password, publicKey, keyBackup };
+  return { fullName, username, login, password, publicKey, keyBackup, ...validateProfileFields(input) };
 }
 
 function validatePublicKey(value) {
@@ -127,6 +149,7 @@ module.exports = {
   createSessionToken,
   parseCookies,
   normalizeLogin,
+  validateProfileFields,
   validateRegistration,
   validatePublicKey,
   validateKeyBackup,

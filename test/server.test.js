@@ -3,9 +3,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const { readFile } = require('node:fs/promises');
+const { mkdtemp, readFile, rm } = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
 const { createApplication } = require('../server');
+const { createStore } = require('../server/store');
 
 globalThis.crypto ||= crypto.webcrypto;
 let secure;
@@ -238,6 +241,132 @@ test('clips, posts, comments, likes and protected media reject invalid input', a
   const clipList = await request('/api/clips', { cookie });
   assert.equal(clipList.payload.clips[0].likes, 1);
   assert.equal(clipList.payload.clips[0].comments[0].content, 'Первый комментарий');
+});
+
+test('profile fields are validated, searchable and editable; post actions enforce ownership', async (t) => {
+  const { application, request } = await createTestApplication(t);
+  const author = await request('/api/auth/register', {
+    method: 'POST', body: {
+      ...registration('Мария Ковалева', 'maria_k', 'maria@example.test', 61),
+      bio: 'Люблю прогулки и книги', city: 'Ростов-на-Дону', birthDate: '1992-06-14',
+      education: 'Южный федеральный университет', work: 'Инженер', interests: 'Книги, музыка'
+    }
+  });
+  assert.equal(author.response.status, 201);
+  const authorCookie = cookieFrom(author.response);
+  assert.equal(author.payload.user.city, 'Ростов-на-Дону');
+  assert.equal(author.payload.user.birthDate, '1992-06-14');
+  assert.equal(author.payload.user.education, 'Южный федеральный университет');
+
+  const viewer = await request('/api/auth/register', {
+    method: 'POST', body: registration('Пётр Тестов', 'petr_t', 'petr@example.test', 71)
+  });
+  assert.equal(viewer.response.status, 201);
+  const viewerCookie = cookieFrom(viewer.response);
+  for (const query of ['@maria_k', 'Ростов', 'федеральный', 'Инженер']) {
+    const results = await request(`/api/users?q=${encodeURIComponent(query)}`, { cookie: viewerCookie });
+    assert.equal(results.response.status, 200);
+    assert.deepEqual(results.payload.users.map((user) => user.username), ['maria_k']);
+  }
+
+  const updated = await request('/api/profile', {
+    cookie: authorCookie, method: 'PATCH', body: {
+      bio: '<b>текст, а не HTML</b>', city: 'Казань', birthDate: '1992-06-14',
+      education: 'КФУ', work: 'Архитектор', interests: 'Бег и театр', status: 'На связи'
+    }
+  });
+  assert.equal(updated.response.status, 200);
+  assert.equal(updated.payload.user.bio, '<b>текст, а не HTML</b>');
+  assert.equal(updated.payload.user.city, 'Казань');
+  assert.equal(updated.payload.user.status, 'На связи');
+  assert.equal((await request('/api/users?q=%D0%9A%D0%B0%D0%B7%D0%B0%D0%BD%D1%8C', { cookie: viewerCookie })).payload.users[0].city, 'Казань');
+  const tooLong = await request('/api/profile', { cookie: authorCookie, method: 'PATCH', body: { bio: 'x'.repeat(601) } });
+  assert.equal(tooLong.response.status, 400);
+  assert.equal(tooLong.payload.error.code, 'INVALID_PROFILE');
+  const nonText = await request('/api/profile', { cookie: authorCookie, method: 'PATCH', body: { bio: ['not text'] } });
+  assert.equal(nonText.response.status, 400);
+  const invalidDate = await request('/api/profile', { cookie: authorCookie, method: 'PATCH', body: { birthDate: '1992-02-30' } });
+  assert.equal(invalidDate.response.status, 400);
+
+  const postImage = await request('/api/media', {
+    cookie: authorCookie, method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream', 'X-Media-Kind': 'image' },
+    body: new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0])
+  });
+  assert.equal(postImage.response.status, 201);
+  const mediaId = postImage.payload.media.id;
+  const created = await request('/api/posts', { cookie: authorCookie, method: 'POST', body: { content: 'Исходная запись', mediaId } });
+  assert.equal(created.response.status, 201);
+  const postId = created.payload.post.id;
+  const feed = await request('/api/posts', { cookie: viewerCookie });
+  assert.equal(feed.payload.posts[0].id, postId);
+
+  const forbiddenEdit = await request(`/api/posts/${postId}`, { cookie: viewerCookie, method: 'PATCH', body: { content: 'Чужое изменение' } });
+  assert.equal(forbiddenEdit.response.status, 403);
+  const edited = await request(`/api/posts/${postId}`, { cookie: authorCookie, method: 'PATCH', body: { content: '<script>обычный текст</script>' } });
+  assert.equal(edited.response.status, 200);
+  assert.equal(edited.payload.post.content, '<script>обычный текст</script>');
+  const comment = await request(`/api/posts/${postId}/comments`, { cookie: viewerCookie, method: 'POST', body: { content: 'Комментарий останется текстом' } });
+  assert.equal(comment.response.status, 201);
+
+  const report = await request(`/api/posts/${postId}/report`, { cookie: viewerCookie, method: 'POST', body: { reason: 'Проверить публикацию' } });
+  assert.equal(report.response.status, 201);
+  assert.equal(application.store.db.prepare('SELECT reason FROM post_reports WHERE post_id=?').get(postId).reason, 'Проверить публикацию');
+  const duplicateReport = await request(`/api/posts/${postId}/report`, { cookie: viewerCookie, method: 'POST', body: { reason: 'Повтор' } });
+  assert.equal(duplicateReport.response.status, 200);
+  assert.equal(duplicateReport.payload.duplicate, true);
+  const hidden = await request(`/api/posts/${postId}/hide`, { cookie: viewerCookie, method: 'POST', body: {} });
+  assert.equal(hidden.response.status, 200);
+  assert.deepEqual((await request('/api/posts', { cookie: viewerCookie })).payload.posts, []);
+  assert.equal((await request('/api/posts', { cookie: authorCookie })).payload.posts[0].id, postId);
+
+  const forbiddenDelete = await request(`/api/posts/${postId}`, { cookie: viewerCookie, method: 'DELETE' });
+  assert.equal(forbiddenDelete.response.status, 403);
+  const deleted = await request(`/api/posts/${postId}`, { cookie: authorCookie, method: 'DELETE' });
+  assert.equal(deleted.response.status, 200);
+  assert.equal(application.store.db.prepare('SELECT 1 FROM posts WHERE id=?').get(postId), undefined);
+  assert.equal(application.store.db.prepare('SELECT 1 FROM comments WHERE post_id=?').get(postId), undefined);
+  assert.equal(application.store.db.prepare('SELECT 1 FROM media WHERE id=?').get(mediaId), undefined);
+});
+
+test('existing SQLite user tables receive an idempotent profile/search migration', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'pulse-profile-migration-'));
+  const filename = path.join(directory, 'legacy.sqlite');
+  const legacy = new DatabaseSync(filename);
+  legacy.exec(`
+    CREATE TABLE users (
+      id TEXT PRIMARY KEY, full_name TEXT NOT NULL, username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+      login TEXT NOT NULL COLLATE NOCASE UNIQUE, password_salt TEXT NOT NULL, password_hash TEXT NOT NULL,
+      password_iterations INTEGER NOT NULL, public_key TEXT NOT NULL, key_backup TEXT NOT NULL,
+      avatar_media_id TEXT, status TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL
+    );
+    INSERT INTO users(id,full_name,username,login,password_salt,password_hash,password_iterations,public_key,key_backup,status,created_at)
+      VALUES('legacy-id','Legacy Person','legacy_user','legacy@example.test','salt','hash',310000,'{}','{}','Старый статус',1);
+  `);
+  legacy.close();
+
+  let store;
+  try {
+    store = createStore(filename);
+    const expectedColumns = ['search_text', 'bio', 'city', 'birth_date', 'education', 'work', 'interests'];
+    const columns = store.db.prepare('PRAGMA table_info(users)').all().map((column) => column.name);
+    for (const column of expectedColumns) assert.ok(columns.includes(column), `missing migrated column ${column}`);
+    const profile = store.getProfile('legacy-id');
+    assert.equal(profile.bio, '');
+    assert.equal(profile.city, '');
+    assert.equal(profile.status, 'Старый статус');
+    assert.deepEqual(store.searchUsers('legacy_user', 'someone-else', new Set()).map((user) => user.username), ['legacy_user']);
+    store.close(); store = null;
+
+    const reopened = createStore(filename);
+    try {
+      assert.equal(reopened.getProfile('legacy-id').interests, '');
+      assert.deepEqual(reopened.searchUsers('legacy', 'someone-else', new Set()).map((user) => user.id), ['legacy-id']);
+    } finally { reopened.close(); }
+  } finally {
+    store?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test('same-origin guard and cookie session protect the API', async (t) => {
