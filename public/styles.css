@@ -345,3 +345,96 @@ button:disabled { opacity:.48; cursor:not-allowed; }
 @media (max-width:760px) {
   .auth-profile-bio { grid-column:auto; }
 }
+
+/* Shared, strictly circular user avatar */
+.user-avatar { aspect-ratio:1/1; border-radius:50%!important; }
+.user-avatar:not(.online) { overflow:hidden; }
+.user-avatar img { width:100%!important; height:100%!important; min-width:100%; display:block!important; object-fit:cover; border-radius:50%!important; clip-path:circle(50%); }
+.user-avatar--default { width:42px; height:42px; }
+.user-avatar--small { width:34px; height:34px; }
+.user-avatar--large { width:74px; height:74px; }
+.user-avatar--xlarge { width:104px; height:104px; }
+.user-avatar.online { overflow:visible; }
+.user-avatar.avatar-preview { width:68px; height:68px; }
+
+/* Required fields, photo picker, local autocomplete and profile controls */
+.form-field-label { display:inline-flex; align-items:center; gap:2px; }
+.required-star { margin-left:2px; color:#ff8192; font-size:13px; font-weight:800; line-height:1; }
+.form-field select { color-scheme:dark; cursor:pointer; }
+.form-field select:focus { border-color:rgba(70,143,255,.58); box-shadow:0 0 0 3px rgba(55,126,244,.08); }
+.form-field select option, .birth-date-parts option { color:#f1f5fa; background:#161e2b; }
+.form-field input.city-input { min-height:44px; }
+.birth-date-parts { grid-template-columns:minmax(54px,.85fr) minmax(78px,1.3fr) minmax(54px,.85fr); }
+.birth-date-parts select { padding-inline:6px; overflow:hidden; text-overflow:clip; white-space:nowrap; font-size:10.5px; }
+.auth-avatar-row { display:flex; align-items:center; gap:14px; padding:12px; border:1px solid var(--border-soft); border-radius:13px; background:rgba(255,255,255,.025); }
+.auth-avatar-copy { min-width:0; display:grid; justify-items:start; gap:6px; }
+.auth-avatar-copy strong { color:#e6edf7; font-size:12px; }
+.auth-avatar-copy span { color:#8795a9; font-size:10px; }
+.auth-avatar-row .secondary-button { min-height:34px; font-size:11px; }
+.autocomplete-wrap { position:relative; width:100%; min-width:0; }
+.autocomplete-list { position:absolute; top:calc(100% + 5px); left:0; right:0; z-index:50; max-height:245px; overflow:auto; padding:5px; border:1px solid rgba(153,185,233,.17); border-radius:12px; background:rgba(17,23,34,.98); box-shadow:0 16px 40px rgba(0,0,0,.48); backdrop-filter:blur(16px); }
+.autocomplete-option { width:100%; min-height:37px; display:block; padding:8px 10px; border:0; border-radius:8px; color:#dbe6f5; background:transparent; cursor:pointer; text-align:left; font-size:11px; line-height:1.4; }
+.autocomplete-option:hover, .autocomplete-option.active { color:#fff; background:rgba(62,128,245,.18); }
+.profile-privacy-section { padding:13px; border:1px solid var(--border-soft); border-radius:13px; background:rgba(255,255,255,.025); }
+.profile-privacy-section .auth-profile-title { margin-bottom:10px; }
+.profile-privacy-section select { min-height:42px; }
+
+/* Friends directory, incoming requests and compact responsive cards */
+.friends-overview, .friends-directory { display:grid; gap:16px; }
+.friends-section { min-width:0; }
+.friends-section-title { margin:0; color:#e8eef8; font-size:15px; font-weight:650; }
+.friends-overview-grid { max-height:225px; overflow:auto; align-content:start; padding:2px 3px 5px; }
+.friends-directory-head { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.friends-directory-head>div { min-width:0; }
+.friends-directory-head p { margin:5px 0 0; }
+.friends-finder-toggle { min-height:38px; flex:0 0 auto; }
+.friends-finder-toggle[aria-expanded="true"] { border-color:rgba(91,153,255,.32); color:#dceaff; background:rgba(60,121,225,.14); }
+.friends-filter-panel { display:grid; gap:11px; padding:13px; border:1px solid var(--border-soft); border-radius:14px; background:rgba(255,255,255,.025); }
+.friends-filter-grid { grid-template-columns:repeat(4,minmax(0,1fr)); }
+.friend-filter select { width:100%; min-width:0; height:38px; padding:0 9px; border:1px solid var(--border); border-radius:10px; outline:0; color:#ecf2fb; background:#161e2b; font-size:11px; }
+.friend-filter select:focus { border-color:rgba(72,139,248,.55); }
+.friends-filter-actions { display:flex; justify-content:flex-end; gap:8px; }
+.friends-grid { grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; }
+.friends-directory-grid { max-height:calc(100dvh - 360px); min-height:80px; overflow:auto; align-content:start; padding:2px 3px 12px; overscroll-behavior:contain; }
+.friend-card { min-width:0; padding:13px; }
+.friend-card-compact { padding:11px; }
+.friend-card-head { min-width:0; gap:9px; }
+.friend-card-info strong { font-size:12px; }
+.friend-card-status { min-height:25px; padding:0 8px; margin:9px 0 8px; font-size:9px; }
+.friend-card-details { max-height:57px; overflow:hidden; gap:5px; font-size:9px; }
+.friend-card-details span { line-height:1.35; }
+.friend-card-actions { display:flex; align-items:stretch; gap:6px; margin-top:10px; }
+.friend-card-actions button { min-width:0; min-height:34px; flex:1 1 0; padding:4px 7px; white-space:normal; text-align:center; font-size:9px; line-height:1.2; }
+.friend-card-actions .quiet-button { border:1px solid rgba(222,235,255,.075); }
+.friends-empty { margin:4px 2px; color:#8391a5; font-size:11px; }
+
+/* Fit the encrypted chat to the available viewport; only the lists scroll */
+.chat-layout { height:calc(100vh - 235px); height:calc(100dvh - 235px); min-height:280px; }
+.chat-sidebar, .conversation { min-height:0; }
+.chat-list, .message-list { overscroll-behavior:contain; }
+.message-compose-wrap { flex:0 0 auto; }
+.message-restriction { min-height:62px; display:flex; align-items:center; gap:10px; padding:12px 16px; border-top:1px solid var(--border-soft); color:#aab7c9; background:rgba(10,14,22,.48); font-size:11px; line-height:1.5; }
+.message-restriction svg { flex:0 0 auto; color:#8aa2c1; }
+@media (max-width:980px) {
+  .friends-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .friends-filter-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+@media (max-width:760px) {
+  .chat-layout { height:calc(100vh - 200px); height:calc(100dvh - 200px); min-height:260px; }
+  .friends-directory-grid { max-height:calc(100dvh - 330px); }
+  .friends-overview-grid { max-height:190px; }
+  .friend-card { padding:10px; }
+  .friend-card-actions { gap:4px; }
+  .friend-card-actions button { padding-inline:4px; font-size:8.5px; }
+}
+@media (max-width:430px) {
+  .friends-directory-head { align-items:flex-start; flex-direction:column; }
+  .friends-finder-toggle { align-self:flex-start; }
+  .friends-grid { gap:7px; }
+  .friends-overview-grid { max-height:180px; }
+  .friend-card-status { gap:5px; }
+  .friend-card-info strong { font-size:10px; }
+  .auth-avatar-row { gap:10px; }
+  .auth-avatar-copy span { font-size:9px; }
+  .birth-date-parts { grid-template-columns:minmax(52px,.85fr) minmax(76px,1.3fr) minmax(52px,.85fr); }
+}

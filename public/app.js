@@ -46,14 +46,18 @@ const FRIEND_FILTERS = [
   ['lastName', 'Фамилия', 'Например, Иванова'],
   ['username', '@username', 'Например, @maria_k'],
   ['city', 'Город', 'Ростов или Ростов-на-Дону'],
-  ['education', 'Учебное заведение', 'Название или часть'],
-  ['work', 'Место работы', 'Компания или должность']
+  ['gender', 'Пол', 'Любой пол'],
+  ['school', 'Школа', 'Название или сокращение'],
+  ['education', 'Учёба', 'Вуз, колледж или филиал'],
+  ['work', 'Работа', 'Компания или должность']
 ];
 
 const state = {
   user: null, privateKey: null, keyBackup: null, hasAccounts: true, authMode: 'login', unlockMode: false,
   pages: {}, activePage: 'chats', currentPeer: null, chatList: [], chatSearch: '', users: [], usersQuery: '', searchTimer: null,
-  posts: [], tracks: [], clips: [], activeMessages: [], expandedPostId: null, chatLoadToken: 0,
+  friends: [], incomingRequests: [], friendsFinderOpen: false, peopleLoadToken: 0,
+  referenceData: { cities: [], institutions: [] }, referenceDataPromise: null,
+  posts: [], tracks: [], clips: [], activeMessages: [], pendingMessageIds: new Set(), expandedPostId: null, chatLoadToken: 0,
   modal: null, socket: null, audio: null, playingTrack: null, recording: null,
   postDraft: null, trackDraft: null, clipDraft: null, profileAvatarDraft: null, avatarData: null, selectedFile: null,
   openPostMenuId: null, objectUrls: new Set(), toastTimer: null, typingPeerId: null, currentUserProfile: null
@@ -100,7 +104,8 @@ function colorClass(user) {
   return `tone-${Math.abs(hash) % 6}`;
 }
 function avatar(user, size = '') {
-  const image = el('span', `avatar ${size} ${colorClass(user)}${user?.online ? ' online' : ''}`);
+  const modifier = size ? `user-avatar--${size}` : 'user-avatar--default';
+  const image = el('span', `user-avatar avatar ${modifier} ${size} ${colorClass(user)}${user?.online ? ' online' : ''}`);
   image.setAttribute('aria-label', user?.fullName || user?.username || 'Профиль');
   const url = mediaUrl(user?.avatarUrl);
   if (url) { const img = el('img'); img.src = url; img.alt = ''; img.loading = 'lazy'; image.append(img); }
@@ -137,15 +142,120 @@ function emptyState(iconName, title, description, actionLabel = '', action = '')
 }
 function formField(labelText, input, className = '') {
   const label = el('label', `form-field ${className}`);
-  label.append(el('span', '', labelText), input); return label;
+  const heading = el('span', 'form-field-label', labelText);
+  if (input?.required || input?.querySelector?.('[required]')) {
+    const star = el('span', 'required-star', '*'); star.setAttribute('aria-hidden', 'true'); heading.append(star);
+  }
+  label.append(heading, input); return label;
+}
+function selectInput(name, options, value = '') {
+  const select = el('select'); select.name = name;
+  for (const [optionValue, label] of options) {
+    const option = el('option', '', label); option.value = optionValue; select.append(option);
+  }
+  select.value = value;
+  return select;
 }
 function textInput(name, placeholder, type = 'text', value = '') {
   const input = el('input'); input.type = type; input.name = name; input.placeholder = placeholder; input.value = value;
   input.autocomplete = type === 'password' ? 'current-password' : 'off'; return input;
 }
+function normalizedSuggestion(value) {
+  return String(value || '').normalize('NFKC').toLocaleLowerCase('ru-RU').replace(/ё/g, 'е').trim();
+}
+async function loadReferenceData() {
+  if (state.referenceDataPromise) return state.referenceDataPromise;
+  state.referenceDataPromise = Promise.all([
+    fetch('/data/russian-cities.json', { credentials: 'same-origin', cache: 'force-cache' }).then((response) => response.ok ? response.json() : []),
+    fetch('/data/institutions.json', { credentials: 'same-origin', cache: 'force-cache' }).then((response) => response.ok ? response.json() : [])
+  ]).then(([cities, institutions]) => {
+    state.referenceData = {
+      cities: Array.isArray(cities) ? cities : [],
+      institutions: Array.isArray(institutions) ? institutions : []
+    };
+    return state.referenceData;
+  }).catch(() => state.referenceData);
+  return state.referenceDataPromise;
+}
+function autocompleteMatches(kind, rawQuery) {
+  const query = normalizedSuggestion(rawQuery);
+  if (query.length < 2) return [];
+  if (kind === 'city') {
+    return state.referenceData.cities.map((item) => {
+      const name = normalizedSuggestion(item.name); const region = normalizedSuggestion(item.region);
+      const match = name.includes(query) || region.includes(query);
+      const score = name === query ? 0 : name.startsWith(query) ? 1 : region.startsWith(query) ? 2 : 3;
+      return { value: item.name, label: `${item.name} · ${item.region}`, searchMatch: match, score };
+    }).filter((item) => item.searchMatch).sort((a, b) => a.score - b.score || a.label.localeCompare(b.label, 'ru')).slice(0, 8);
+  }
+  return state.referenceData.institutions.map((item) => {
+    const school = item.type === 'school';
+    const allowed = kind === 'school' ? school : !school;
+    const aliases = Array.isArray(item.aliases) ? item.aliases : [];
+    const searchValues = [item.name, item.city, ...aliases].map(normalizedSuggestion);
+    const matchIndex = searchValues.findIndex((value) => value.includes(query));
+    const score = searchValues.some((value) => value === query) ? 0
+      : searchValues.some((value) => value.startsWith(query)) ? 1 : 2;
+    const suffix = item.city ? ` · ${item.city}` : '';
+    return { value: item.name, label: `${item.name}${suffix}`, searchMatch: allowed && matchIndex >= 0, score };
+  }).filter((item) => item.searchMatch).sort((a, b) => a.score - b.score || a.label.localeCompare(b.label, 'ru')).slice(0, 8);
+}
+let autocompleteSequence = 0;
+function bindAutocomplete(input) {
+  if (input.dataset.autocompleteReady) return;
+  input.dataset.autocompleteReady = 'true';
+  const kind = input.dataset.autocomplete;
+  const wrapper = el('div', 'autocomplete-wrap');
+  const list = el('div', 'autocomplete-list');
+  list.id = `pulse-suggestions-${++autocompleteSequence}`; list.setAttribute('role', 'listbox'); list.hidden = true;
+  input.parentNode.insertBefore(wrapper, input); wrapper.append(input, list);
+  input.setAttribute('role', 'combobox'); input.setAttribute('aria-autocomplete', 'list');
+  input.setAttribute('aria-controls', list.id); input.setAttribute('aria-expanded', 'false');
+  let matches = []; let activeIndex = -1;
+  const close = () => { list.hidden = true; input.setAttribute('aria-expanded', 'false'); input.removeAttribute('aria-activedescendant'); activeIndex = -1; };
+  const render = () => {
+    matches = autocompleteMatches(kind, input.value); activeIndex = -1;
+    list.replaceChildren();
+    for (const [index, item] of matches.entries()) {
+      const option = el('button', 'autocomplete-option', item.label); option.type = 'button'; option.id = `${list.id}-option-${index}`;
+      option.setAttribute('role', 'option'); option.setAttribute('aria-selected', 'false');
+      option.addEventListener('pointerdown', (event) => event.preventDefault());
+      option.addEventListener('click', () => {
+        input.value = item.value; close(); input.dispatchEvent(new Event('input', { bubbles: true })); input.focus();
+      });
+      list.append(option);
+    }
+    list.hidden = matches.length === 0; input.setAttribute('aria-expanded', String(matches.length > 0));
+  };
+  input.addEventListener('input', render);
+  input.addEventListener('focus', render);
+  input.addEventListener('blur', () => setTimeout(close, 120));
+  input.addEventListener('keydown', (event) => {
+    if (list.hidden || !matches.length) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      activeIndex = (activeIndex + (event.key === 'ArrowDown' ? 1 : -1) + matches.length) % matches.length;
+      for (const [index, option] of [...list.children].entries()) {
+        const active = index === activeIndex; option.classList.toggle('active', active); option.setAttribute('aria-selected', String(active));
+      }
+      input.setAttribute('aria-activedescendant', `${list.id}-option-${activeIndex}`);
+    } else if (event.key === 'Enter' && activeIndex >= 0) {
+      event.preventDefault(); list.children[activeIndex]?.click();
+    } else if (event.key === 'Escape') close();
+  });
+}
+function enhanceAutocomplete(container = document) {
+  const attach = () => container.querySelectorAll('[data-autocomplete]').forEach((input) => {
+    if (input.isConnected) bindAutocomplete(input);
+  });
+  if (state.referenceData.cities.length || state.referenceData.institutions.length) { attach(); return; }
+  void loadReferenceData().then(attach);
+}
 function birthDateField(labelText, initialIso = '', { required = false } = {}) {
   const field = el('div', 'form-field birth-date-field');
-  append(field, el('span', '', labelText));
+  const fieldTitle = el('span', 'form-field-label', labelText);
+  if (required) { const star = el('span', 'required-star', '*'); star.setAttribute('aria-hidden', 'true'); fieldTitle.append(star); }
+  field.append(fieldTitle);
   const control = el('div', 'birth-date-control');
   const parts = el('div', 'birth-date-parts');
   const makeSelect = (part, label, placeholder, values) => {
@@ -258,22 +368,31 @@ function showAuth({ mode = 'login', hasAccounts = true, unlock = false, prefillL
     const passwordField = formField('Пароль', password);
     const meter = el('span', 'password-meter-fill'); const meterTrack = el('div', 'password-meter'); meterTrack.append(meter);
     const strength = el('span', 'password-hint', 'Добавьте длину, цифры и разные регистры.'); append(passwordField, meterTrack, strength); passwordField.dataset.strength = 'true';
-    const avatarInput = el('input'); avatarInput.type = 'file'; avatarInput.name = 'avatar'; avatarInput.accept = 'image/jpeg,image/png,image/webp'; avatarInput.dataset.role = 'avatar-file';
-    const avatarRow = el('div', 'auth-avatar-row'); const preview = el('span', 'avatar-preview'); preview.append(svgIcon('users', 24));
-    append(avatarRow, preview, formField('Фото профиля', avatarInput));
+    const avatarInput = el('input'); avatarInput.type = 'file'; avatarInput.name = 'avatar'; avatarInput.accept = 'image/jpeg,image/png,image/webp'; avatarInput.hidden = true; avatarInput.dataset.role = 'avatar-file';
+    const avatarRow = el('div', 'auth-avatar-row');
+    const preview = el('span', 'user-avatar avatar user-avatar--large avatar-preview'); preview.append(svgIcon('users', 24));
+    const avatarCopy = el('div', 'auth-avatar-copy');
+    append(avatarCopy, el('strong', '', 'Фото профиля'), el('span', '', 'JPEG, PNG или WebP · до 3 МБ'), actionButton('Выбрать фото', 'choose-avatar', 'image', 'secondary-button'));
+    append(avatarRow, preview, avatarCopy, avatarInput);
     const profileSection = el('section', 'auth-profile-section');
     profileSection.append(el('h2', 'auth-profile-title', 'Анкета'));
     const profileGrid = el('div', 'auth-grid auth-profile-grid');
-    const city = textInput('city', 'Например, Ростов-на-Дону'); city.maxLength = 100; city.required = true;
+    const city = textInput('city', 'Например, Ростов-на-Дону'); city.maxLength = 100; city.required = true; city.dataset.autocomplete = 'city'; city.classList.add('city-input');
     const cityRequiredMessage = 'Укажите город — это поле обязательно для регистрации.';
     city.setCustomValidity(cityRequiredMessage);
     city.addEventListener('input', () => city.setCustomValidity(city.value.trim() ? '' : cityRequiredMessage));
     const birthDate = birthDateField('Дата рождения', '', { required: true });
-    const education = textInput('education', 'Учебное заведение'); education.maxLength = 160;
+    const gender = selectInput('gender', [['', 'Выберите пол'], ['female', 'Женский'], ['male', 'Мужской'], ['other', 'Другое']]); gender.required = true;
+    const school = textInput('school', 'Школа или сокращение'); school.maxLength = 160; school.dataset.autocomplete = 'school';
+    const education = textInput('education', 'Вуз, колледж или филиал'); education.maxLength = 160; education.dataset.autocomplete = 'education';
     const work = textInput('work', 'Компания или должность'); work.maxLength = 160;
     const interests = textInput('interests', 'Например, музыка, путешествия'); interests.maxLength = 240;
     const bio = el('textarea'); bio.name = 'bio'; bio.maxLength = 600; bio.rows = 3; bio.placeholder = 'Коротко расскажите о себе…';
-    profileGrid.append(formField('Город', city), birthDate, formField('Образование', education), formField('Работа', work), formField('Интересы', interests), formField('О себе', bio, 'auth-profile-bio'));
+    profileGrid.append(
+      formField('Город', city), birthDate, formField('Пол', gender), formField('Школа', school),
+      formField('Образование', education), formField('Работа', work), formField('Интересы', interests),
+      formField('О себе', bio, 'auth-profile-bio')
+    );
     profileSection.append(profileGrid);
     form.append(row, formField('Email или логин', login), passwordField, avatarRow, profileSection);
   } else {
@@ -285,7 +404,7 @@ function showAuth({ mode = 'login', hasAccounts = true, unlock = false, prefillL
   const submit = el('button', 'primary-button auth-submit', mode === 'register' && !unlock ? 'Зарегистрироваться' : 'Войти в Пульс'); submit.type = 'submit';
   form.append(submit);
   const footnote = el('p', 'auth-footnote', 'Приватный ключ шифрования создаётся в браузере и не передаётся серверу в открытом виде.');
-  append(card, form, footnote); shell.append(card); root.append(shell);
+  append(card, form, footnote); shell.append(card); root.append(shell); enhanceAutocomplete(root);
 }
 function passwordScore(value) {
   let score = 0;
@@ -333,6 +452,7 @@ async function submitAuth(form) {
         fullName: formData.get('fullName'), username: formData.get('username'), login: formData.get('login'), password,
         publicKey: identity.publicKey, keyBackup: identity.keyBackup, avatarData: state.avatarData || null,
         bio: formData.get('bio') || '', city: formData.get('city') || '', birthDate: formData.get('birthDate') || '',
+        gender: formData.get('gender') || '', school: formData.get('school') || '',
         education: formData.get('education') || '', work: formData.get('work') || '', interests: formData.get('interests') || ''
       } });
       await savePrivateKey(response.user.id, identity.privateKey);
@@ -377,7 +497,7 @@ async function mountApplication() {
   const dock = buildPlayerDock();
   const modalRoot = el('div', 'modal-root'); modalRoot.setAttribute('aria-live', 'polite');
   const toastLayer = el('div', 'toast-layer'); toastLayer.setAttribute('aria-live', 'polite');
-  append(shell, header, main, dock, modalRoot, toastLayer); root.append(shell);
+  append(shell, header, main, dock, modalRoot, toastLayer); root.append(shell); enhanceAutocomplete(root);
   setupAudioDock(dock);
   updateHeaderUser();
   switchPage(state.activePage, false);
@@ -747,11 +867,19 @@ async function openConversation(peerId) {
   try {
     const data = await api(`/api/messages/${encodeURIComponent(peer.id)}`);
     if (token !== state.chatLoadToken || state.currentPeer?.id !== peer.id) return;
-    state.currentPeer = data.peer; state.activeMessages = [];
+    data.peer.canMessage = Boolean(data.canSend);
+    state.currentPeer = data.peer;
     for (const row of data.messages) {
+      if (state.activeMessages.some((item) => item.id === row.id)) continue;
       const item = await decryptMessageRow(row, data.peer);
-      state.activeMessages.push(item);
+      if (token !== state.chatLoadToken || state.currentPeer?.id !== peer.id) {
+        if (item.mediaSrc?.startsWith('blob:')) { URL.revokeObjectURL(item.mediaSrc); state.objectUrls.delete(item.mediaSrc); }
+        return;
+      }
+      if (!state.activeMessages.some((existing) => existing.id === row.id)) state.activeMessages.push(item);
+      else if (item.mediaSrc?.startsWith('blob:')) { URL.revokeObjectURL(item.mediaSrc); state.objectUrls.delete(item.mediaSrc); }
     }
+    state.activeMessages.sort((a, b) => a.createdAt - b.createdAt);
     buildConversation(data.peer, false);
     renderMessageList();
   } catch (error) { if (token === state.chatLoadToken) toast(error.message); }
@@ -768,14 +896,21 @@ function buildConversation(peer, showLoading = false) {
   const lock = el('span', 'encryption-chip'); lock.append(svgIcon('lock', 12), document.createTextNode('E2EE'));
   append(header, back, avatar(peer), identity, lock);
   const messages = el('div', 'message-list'); messages.dataset.role = 'message-list'; messages.setAttribute('aria-live', 'polite');
-  const composeWrap = el('div', 'message-compose-wrap');
-  const form = el('form', 'message-composer'); form.dataset.form = 'send-message';
-  const fileInput = el('input'); fileInput.type = 'file'; fileInput.accept = 'image/jpeg,image/png,image/webp'; fileInput.hidden = true; fileInput.dataset.role = 'message-image-file';
-  const attach = iconButton('choose-message-image', 'image', 'Прикрепить изображение', 'composer-icon');
-  const textarea = el('textarea'); textarea.name = 'text'; textarea.placeholder = 'Написать сообщение…'; textarea.rows = 1; textarea.maxLength = 4000; textarea.dataset.role = 'message-input';
-  const mic = iconButton('start-recording', 'mic', 'Записать голосовое сообщение', 'composer-icon');
-  const send = iconButton('noop', 'send', 'Отправить сообщение', 'composer-send'); send.type = 'submit'; send.className = 'composer-send'; send.removeAttribute('data-action');
-  append(form, fileInput, attach, textarea, mic, send); composeWrap.append(form);
+  let composeWrap;
+  let textarea = null;
+  if (peer.canMessage !== false) {
+    composeWrap = el('div', 'message-compose-wrap');
+    const form = el('form', 'message-composer'); form.dataset.form = 'send-message';
+    const fileInput = el('input'); fileInput.type = 'file'; fileInput.accept = 'image/jpeg,image/png,image/webp'; fileInput.hidden = true; fileInput.dataset.role = 'message-image-file';
+    const attach = iconButton('choose-message-image', 'image', 'Прикрепить изображение', 'composer-icon');
+    textarea = el('textarea'); textarea.name = 'text'; textarea.placeholder = 'Написать сообщение…'; textarea.rows = 1; textarea.maxLength = 4000; textarea.dataset.role = 'message-input';
+    const mic = iconButton('start-recording', 'mic', 'Записать голосовое сообщение', 'composer-icon');
+    const send = iconButton('noop', 'send', 'Отправить сообщение', 'composer-send'); send.type = 'submit'; send.className = 'composer-send'; send.removeAttribute('data-action');
+    append(form, fileInput, attach, textarea, mic, send); composeWrap.append(form);
+  } else {
+    composeWrap = el('div', 'message-restriction');
+    composeWrap.append(svgIcon('lock', 17), el('span', '', 'Пользователь ограничил входящие сообщения. Отправить сообщение сейчас нельзя.'));
+  }
   append(main, header, messages, composeWrap);
   if (showLoading) { messages.append(encryptionNote(), el('p', 'muted small', 'Загружаем переписку…')); }
   state.pageParts.chats.messageList = messages; state.pageParts.chats.messageInput = textarea;
@@ -841,6 +976,7 @@ async function sendChatMessage(text, file = null, fileKind = 'image') {
   if (!content && !file) return;
   const conversationToken = state.chatLoadToken;
   const form = state.pageParts.chats?.chatMain.querySelector('.message-composer');
+  const messageInput = form?.querySelector('[name="text"]'); const initialInputValue = messageInput?.value;
   const sendButton = form?.querySelector('[type="submit"]'); if (sendButton) sendButton.disabled = true;
   let attachment = null; let attachmentId = null; let localUrl = ''; let draftId = null;
   try {
@@ -858,78 +994,181 @@ async function sendChatMessage(text, file = null, fileKind = 'image') {
       payload = { type: fileKind, text: content, attachment };
     } else payload = { type: 'text', text: content };
     const envelope = await encryptPayload(state.privateKey, peer.publicKey, state.user.id, peer.id, payload);
-    const result = await api('/api/messages', { method: 'POST', body: { recipientId: peer.id, ...envelope, attachmentId } });
+    const clientMessageId = crypto.randomUUID();
+    const result = await api('/api/messages', { method: 'POST', body: { recipientId: peer.id, ...envelope, attachmentId, clientMessageId } });
     if (state.currentPeer?.id === peer.id && state.chatLoadToken === conversationToken) {
       const item = makeMessageItem(result.message, payload, localUrl);
       if (!state.activeMessages.some((existing) => existing.id === item.id)) state.activeMessages.push(item);
+      else if (localUrl) { URL.revokeObjectURL(localUrl); state.objectUrls.delete(localUrl); localUrl = ''; }
       renderMessageList(); renderChatList();
-      if (form) { form.querySelector('[name="text"]').value = ''; state.pageParts.chats.messageInput?.focus(); }
+      if (messageInput && messageInput.value === initialInputValue) messageInput.value = '';
+      state.pageParts.chats.messageInput?.focus();
+    } else if (localUrl) {
+      URL.revokeObjectURL(localUrl); state.objectUrls.delete(localUrl); localUrl = '';
     }
-    await refreshChats();
+    await refreshChats().catch((error) => console.warn('Не удалось обновить список переписок:', error));
   } catch (error) {
     if (draftId) await removeDraftBlob(draftId).catch(() => {});
     if (localUrl) { URL.revokeObjectURL(localUrl); state.objectUrls.delete(localUrl); }
+    if (error.code === 'MESSAGING_RESTRICTED' && state.currentPeer?.id === peer.id) {
+      peer.canMessage = false; state.currentPeer.canMessage = false; buildConversation(peer, false);
+    }
     toast(error.message || 'Не удалось отправить сообщение.');
   }
   finally { if (sendButton) sendButton.disabled = false; }
 }
+async function receiveSocketMessage(row) {
+  if (!row?.id || !state.user) return;
+  const peerId = row.senderId === state.user.id ? row.recipientId : row.senderId;
+  const isCurrentConversation = state.currentPeer?.id === peerId && state.activePage === 'chats';
+  const loadToken = state.chatLoadToken;
+  if (isCurrentConversation && !state.pendingMessageIds.has(row.id) && !state.activeMessages.some((item) => item.id === row.id)) {
+    state.pendingMessageIds.add(row.id);
+    try {
+      const item = await decryptMessageRow(row, state.currentPeer);
+      if (loadToken === state.chatLoadToken && state.currentPeer?.id === peerId
+        && !state.activeMessages.some((existing) => existing.id === item.id)) {
+        state.activeMessages.push(item); renderMessageList();
+      } else if (item.mediaSrc?.startsWith('blob:')) {
+        URL.revokeObjectURL(item.mediaSrc); state.objectUrls.delete(item.mediaSrc);
+      }
+    } finally { state.pendingMessageIds.delete(row.id); }
+  }
+  await refreshChats().catch(() => {});
+}
 
 /* People search */
 function buildFriendsPage(base) {
-  const toolbar = el('div', 'friends-toolbar');
+  const overview = el('section', 'friends-overview');
+  const friendsSection = el('section', 'friends-section');
+  friendsSection.append(el('h2', 'friends-section-title', 'Подтверждённые друзья'));
+  const friends = el('div', 'friends-grid friends-overview-grid'); friends.dataset.role = 'confirmed-friends';
+  friendsSection.append(friends);
+  const requestsSection = el('section', 'friends-section');
+  requestsSection.append(el('h2', 'friends-section-title', 'Входящие заявки'));
+  const requests = el('div', 'friends-grid friends-overview-grid'); requests.dataset.role = 'incoming-requests';
+  requestsSection.append(requests); append(overview, friendsSection, requestsSection);
+
+  const directory = el('section', 'friends-directory');
+  const directoryHead = el('div', 'friends-directory-head');
+  append(directoryHead, el('div', '', null));
+  append(directoryHead.firstElementChild, el('h2', 'friends-section-title', 'Люди в Пульсе'), el('p', 'muted small', 'Все пользователи с открытым профилем и ваши друзья'));
+  const finderToggle = actionButton('Найти Пульс', 'toggle-friend-finder', 'search', 'secondary-button friends-finder-toggle');
+  finderToggle.setAttribute('aria-expanded', 'false'); finderToggle.setAttribute('aria-controls', 'friends-filter-panel');
+  directoryHead.append(finderToggle);
+  const panel = el('div', 'friends-filter-panel'); panel.id = 'friends-filter-panel'; panel.hidden = true;
   const filters = el('div', 'friends-filter-grid');
   for (const [key, labelText, placeholder] of FRIEND_FILTERS) {
     const field = el('label', 'friend-filter'); field.append(el('span', '', labelText));
-    const input = el('input'); input.type = 'search'; input.placeholder = placeholder; input.dataset.role = 'friends-filter'; input.dataset.filter = key;
-    input.setAttribute('aria-label', `Фильтр: ${labelText}`); input.autocomplete = 'off';
+    let input;
+    if (key === 'gender') {
+      input = selectInput(key, [['', 'Любой пол'], ['female', 'Женский'], ['male', 'Мужской'], ['other', 'Другое']]);
+    } else {
+      input = el('input'); input.type = 'search'; input.placeholder = placeholder; input.autocomplete = 'off';
+      if (key === 'city') input.dataset.autocomplete = 'city';
+      if (key === 'school') input.dataset.autocomplete = 'school';
+      if (key === 'education') input.dataset.autocomplete = 'education';
+    }
+    input.dataset.role = 'friends-filter'; input.dataset.filter = key; input.setAttribute('aria-label', `Фильтр: ${labelText}`);
     field.append(input); filters.append(field);
   }
-  const refresh = actionButton('Обновить список', 'refresh-people', 'users', 'secondary-button');
-  toolbar.append(filters, refresh);
-  const results = el('div', 'friends-grid'); results.dataset.role = 'people-results'; append(base.content, toolbar, results); base.peopleResults = results;
+  const filterActions = el('div', 'friends-filter-actions');
+  filterActions.append(actionButton('Очистить фильтры', 'clear-friends-search', null, 'quiet-button'), actionButton('Обновить список', 'refresh-people', 'users', 'secondary-button'));
+  append(panel, filters, filterActions);
+  const allUsers = el('div', 'friends-grid friends-directory-grid'); allUsers.dataset.role = 'people-results';
+  append(directory, directoryHead, panel, allUsers);
+  append(base.content, overview, directory);
+  base.confirmedFriends = friends; base.incomingRequests = requests; base.peopleResults = allUsers;
+  state.friendsFinderOpen = false;
+  enhanceAutocomplete(base.content);
 }
 async function loadPeople(criteria = readPeopleFilters()) {
-  const params = new URLSearchParams();
-  let queryLabel = '';
-  if (typeof criteria === 'string') {
-    const query = criteria.trim(); if (query) params.set('q', query);
-    queryLabel = query;
-  } else {
-    for (const [key] of FRIEND_FILTERS) {
-      const value = String(criteria?.[key] || '').trim();
-      if (value) params.set(key, value);
+  const loadToken = ++state.peopleLoadToken;
+  try {
+    const collection = await api('/api/friends');
+    const params = new URLSearchParams(); let queryLabel = '';
+    if (typeof criteria === 'string') {
+      const query = criteria.trim(); if (query) params.set('q', query);
+      queryLabel = query;
+    } else {
+      for (const [key] of FRIEND_FILTERS) {
+        const value = String(criteria?.[key] || '').trim();
+        if (value) params.set(key, value);
+      }
+      queryLabel = describePeopleFilters(criteria || {});
     }
-    queryLabel = describePeopleFilters(criteria || {});
+    let users = collection.users || [];
+    if (params.size) ({ users } = await api(`/api/users?${params.toString()}`));
+    if (loadToken !== state.peopleLoadToken) return;
+    state.friends = collection.friends || []; state.incomingRequests = collection.incomingRequests || [];
+    state.users = users || [];
+    clearPageError('friends');
+    state.usersQuery = queryLabel; renderFriendSections(); renderPeople();
+  } catch (error) {
+    if (loadToken !== state.peopleLoadToken) return;
+    throw error;
   }
-  const suffix = params.size ? `?${params.toString()}` : '';
-  const { users } = await api(`/api/users${suffix}`);
-  clearPageError('friends');
-  state.usersQuery = queryLabel; state.users = users || []; renderPeople();
+}
+function friendCard(user, section = 'directory') {
+  const card = el('article', `glass-card friend-card ${section === 'directory' ? 'friend-card-compact' : ''}`);
+  const head = el('div', 'friend-card-head'); const info = el('div', 'friend-card-info');
+  append(info, el('strong', '', user.fullName), el('span', '', `@${user.username}`)); append(head, avatar(user, 'small'), info);
+  const status = el('div', `friend-card-status ${user.online ? 'online' : 'offline'}`);
+  append(status, el('i', 'online-dot-small'), user.online ? 'в сети' : (user.status || 'на связи'));
+  const details = el('div', 'friend-card-details');
+  for (const [icon, value] of [['pin', user.city], ['graduation', user.school], ['graduation', user.education], ['briefcase', user.work]]) {
+    if (!value) continue;
+    const fact = el('span'); append(fact, svgIcon(icon, 13), value); details.append(fact);
+  }
+  const actions = el('div', 'friend-card-actions');
+  const button = (label, action, className = 'secondary-button', icon = null) => {
+    const item = actionButton(label, action, icon, className); item.dataset.id = user.id; return item;
+  };
+  if (section === 'incoming') {
+    actions.append(button('Принять заявку', 'accept-friend-request', 'primary-button'), button('Отклонить', 'decline-friend-request', 'quiet-button'));
+  } else if (section === 'friend') {
+    const message = button(user.canMessage ? 'Написать' : 'Сообщения закрыты', user.canMessage ? 'open-peer' : 'noop', user.canMessage ? 'primary-button' : 'secondary-button', 'message');
+    if (!user.canMessage) message.disabled = true;
+    actions.append(message, button('Удалить друга', 'remove-friend', 'quiet-button'));
+  } else {
+    const relation = user.friendshipStatus || 'none';
+    if (relation === 'accepted') {
+      const statusButton = button('В друзьях', 'noop', 'secondary-button'); statusButton.disabled = true; actions.append(statusButton);
+    } else if (relation === 'pending-outgoing') {
+      const statusButton = button('Заявка отправлена', 'noop', 'secondary-button'); statusButton.disabled = true; actions.append(statusButton);
+    } else if (relation === 'pending-incoming') {
+      actions.append(button('Принять', 'accept-friend-request', 'primary-button'), button('Отклонить', 'decline-friend-request', 'quiet-button'));
+    } else actions.append(button('Добавить в друзья', 'send-friend-request', 'primary-button', 'plus'));
+  }
+  append(card, head, status, details, actions); return card;
+}
+function renderFriendSections() {
+  const friends = state.pageParts.friends?.confirmedFriends;
+  const incoming = state.pageParts.friends?.incomingRequests;
+  if (!friends || !incoming) return;
+  const friendsFragment = document.createDocumentFragment();
+  if (state.friends.length) for (const user of state.friends) friendsFragment.append(friendCard(user, 'friend'));
+  else friendsFragment.append(el('p', 'friends-empty', 'Пока нет подтверждённых друзей.'));
+  friends.replaceChildren(friendsFragment);
+  const incomingFragment = document.createDocumentFragment();
+  if (state.incomingRequests.length) for (const user of state.incomingRequests) incomingFragment.append(friendCard(user, 'incoming'));
+  else incomingFragment.append(el('p', 'friends-empty', 'Входящих заявок пока нет.'));
+  incoming.replaceChildren(incomingFragment);
 }
 function renderPeople() {
   const container = state.pageParts.friends?.peopleResults; if (!container) return;
   if (!state.users.length) {
     const query = state.usersQuery || describePeopleFilters(readPeopleFilters()) || searchValue();
     container.replaceChildren(emptyState(
-      'users', query ? 'Совпадений пока нет' : 'Пока здесь только вы',
-      query ? 'Измените запрос или очистите поиск. Для теста диалога используйте другой браузер или профиль.' : 'Ищите по имени, @никнейму, городу, учёбе или работе. Для теста диалога откройте второй аккаунт в другом браузере или профиле.',
-      query ? 'Очистить поиск' : 'Обновить список', query ? 'clear-friends-search' : 'refresh-people'
+      'users', query ? 'Совпадений пока нет' : 'Новых пользователей пока нет',
+      query ? 'Измените запрос или очистите фильтры. Закрытые профили не показываются в поиске.' : 'Когда в Пульсе появятся другие пользователи, они отобразятся здесь.',
+      query ? 'Очистить фильтры' : 'Обновить список', query ? 'clear-friends-search' : 'refresh-people'
     ));
     return;
   }
-  const cards = state.users.map((user) => {
-    const card = el('article', 'glass-card friend-card'); const head = el('div', 'friend-card-head');
-    const info = el('div', 'friend-card-info'); append(info, el('strong', '', user.fullName), el('span', '', `@${user.username}`)); append(head, avatar(user), info);
-    const status = el('div', `friend-card-status ${user.online ? 'online' : 'offline'}`); append(status, el('i', 'online-dot-small'), user.online ? 'в сети' : (user.status || 'на связи'));
-    const details = el('div', 'friend-card-details');
-    for (const [icon, value] of [['pin', user.city], ['graduation', user.education], ['briefcase', user.work]]) {
-      if (!value) continue;
-      const fact = el('span'); append(fact, svgIcon(icon, 13), value); details.append(fact);
-    }
-    const actions = el('div', 'friend-card-actions'); const message = actionButton('Написать', 'open-peer', 'message', 'primary-button'); message.dataset.id = user.id;
-    actions.append(message); append(card, head, status, details, actions); return card;
-  });
-  container.replaceChildren(...cards);
+  const fragment = document.createDocumentFragment();
+  for (const user of state.users) fragment.append(friendCard(user, 'directory'));
+  container.replaceChildren(fragment);
 }
 
 /* Music library */
@@ -1064,8 +1303,10 @@ function renderProfile() {
   about.append(aboutHead, el('p', 'muted small profile-account-meta', `Аккаунт создан ${shortTime(profile.createdAt) || 'сегодня'} · @${profile.username}`));
   const facts = el('div', 'profile-facts');
   facts.append(
-    profileFact('pin', 'Город', profile.city || 'Не указан'),
+    profileFact('sparkle', 'Пол', formatGender(profile.gender) || 'Не указан'),
     profileFact('calendar', 'Дата рождения', formatBirthDate(profile.birthDate) || 'Не указана'),
+    profileFact('pin', 'Город', profile.city || 'Не указан'),
+    profileFact('graduation', 'Школа', profile.school || 'Не указана'),
     profileFact('graduation', 'Образование', profile.education || 'Не указано'),
     profileFact('briefcase', 'Работа', profile.work || 'Не указана')
   );
@@ -1085,6 +1326,9 @@ function formatBirthDate(value) {
   const date = new Date(`${value}T00:00:00`);
   return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' });
 }
+function formatGender(value) {
+  return ({ female: 'Женский', male: 'Мужской', other: 'Другое' })[value] || '';
+}
 function openEditProfileModal() {
   const profile = state.currentUserProfile || state.user;
   const { modal, body, form } = createModal('Редактировать профиль', 'Информация появится в анкете и поможет людям найти вас.');
@@ -1097,31 +1341,46 @@ function openEditProfileModal() {
   append(avatarCopy, el('strong', '', 'Фото профиля'), el('span', '', 'JPEG, PNG или WebP · до 10 МБ'), actionButton('Выбрать фото', 'choose-profile-avatar', 'image', 'secondary-button'));
   avatarRow.append(preview, avatarCopy, file);
   const grid = el('div', 'profile-edit-grid');
-  const city = textInput('city', 'Ваш город', 'text', profile.city || ''); city.maxLength = 100;
+  const city = textInput('city', 'Ваш город', 'text', profile.city || ''); city.maxLength = 100; city.dataset.autocomplete = 'city'; city.classList.add('city-input');
   const birthDate = birthDateField('Дата рождения', profile.birthDate || '', { required: false });
-  const education = textInput('education', 'Учебное заведение', 'text', profile.education || ''); education.maxLength = 160;
+  const gender = selectInput('gender', [['', 'Выберите пол'], ['female', 'Женский'], ['male', 'Мужской'], ['other', 'Другое']], profile.gender || ''); gender.required = true;
+  const school = textInput('school', 'Школа или сокращение', 'text', profile.school || ''); school.maxLength = 160; school.dataset.autocomplete = 'school';
+  const education = textInput('education', 'Вуз, колледж или филиал', 'text', profile.education || ''); education.maxLength = 160; education.dataset.autocomplete = 'education';
   const work = textInput('work', 'Место работы или должность', 'text', profile.work || ''); work.maxLength = 160;
   const interests = textInput('interests', 'Например, музыка, бег, путешествия', 'text', profile.interests || ''); interests.maxLength = 240;
   const status = textInput('status', 'Короткая строка о настроении', 'text', profile.status || ''); status.maxLength = 160;
   const bio = el('textarea'); bio.name = 'bio'; bio.maxLength = 600; bio.rows = 4; bio.placeholder = 'Расскажите о себе…'; bio.value = profile.bio || '';
   append(grid,
-    formField('Город', city), birthDate,
+    formField('Город', city), birthDate, formField('Пол', gender), formField('Школа', school),
     formField('Образование', education), formField('Работа', work),
     formField('Интересы', interests), formField('Статус', status),
     formField('О себе', bio, 'profile-bio-field')
   );
+  const privacy = el('section', 'profile-privacy-section');
+  privacy.append(el('h3', 'auth-profile-title', 'Приватность'));
+  const privacyGrid = el('div', 'profile-edit-grid');
+  const messagePrivacy = selectInput('messagePrivacy', [
+    ['everyone', 'Все пользователи'], ['friends', 'Только друзья'], ['nobody', 'Никто']
+  ], profile.messagePrivacy || 'everyone');
+  const profileVisibility = selectInput('profileVisibility', [
+    ['public', 'Открытый профиль'], ['friends', 'Только друзьям']
+  ], profile.profileVisibility || 'public');
+  privacyGrid.append(formField('Кто может писать', messagePrivacy), formField('Видимость анкеты', profileVisibility));
+  privacy.append(privacyGrid);
   const error = el('div', 'inline-error');
   const footer = el('div', 'modal-actions'); footer.append(actionButton('Отмена', 'close-modal', null, 'secondary-button'));
   const submit = el('button', 'primary-button', 'Сохранить изменения'); submit.type = 'submit'; footer.append(submit);
-  form.append(avatarRow, grid, error, footer); body.append(form);
+  form.append(avatarRow, grid, privacy, error, footer); body.append(form); enhanceAutocomplete(body);
 }
 async function saveProfile(form) {
   const data = new FormData(form); const submit = form.querySelector('[type="submit"]'); submit.disabled = true;
   const payload = {
     bio: data.get('bio')?.toString() || '', city: data.get('city')?.toString() || '',
-    birthDate: data.get('birthDate')?.toString() || '', education: data.get('education')?.toString() || '',
+    birthDate: data.get('birthDate')?.toString() || '', gender: data.get('gender')?.toString() || '',
+    school: data.get('school')?.toString() || '', education: data.get('education')?.toString() || '',
     work: data.get('work')?.toString() || '', interests: data.get('interests')?.toString() || '',
-    status: data.get('status')?.toString() || ''
+    status: data.get('status')?.toString() || '', messagePrivacy: data.get('messagePrivacy')?.toString() || 'everyone',
+    profileVisibility: data.get('profileVisibility')?.toString() || 'public'
   };
   const draft = state.profileAvatarDraft;
   try {
@@ -1240,11 +1499,31 @@ root.addEventListener('click', async (event) => {
     else if (action === 'hide-post') await hidePost(target.dataset.id);
     else if (action === 'open-peer') { state.chatSearch = ''; switchPage('chats'); await openConversation(target.dataset.id); }
     else if (action === 'refresh-people') await loadPeople(readPeopleFilters());
+    else if (action === 'toggle-friend-finder') {
+      state.friendsFinderOpen = !state.friendsFinderOpen;
+      const panel = document.querySelector('.friends-filter-panel'); const toggle = document.querySelector('.friends-finder-toggle');
+      if (panel) panel.hidden = !state.friendsFinderOpen;
+      toggle?.setAttribute('aria-expanded', String(state.friendsFinderOpen));
+      if (state.friendsFinderOpen) document.querySelector('[data-role="friends-filter"]')?.focus();
+    }
+    else if (action === 'send-friend-request') {
+      await api(`/api/friends/${encodeURIComponent(target.dataset.id)}/request`, { method: 'POST', body: {} });
+      await loadPeople(readPeopleFilters()); toast('Заявка в друзья отправлена.');
+    }
+    else if (action === 'accept-friend-request') {
+      await api(`/api/friends/${encodeURIComponent(target.dataset.id)}/accept`, { method: 'POST', body: {} });
+      await loadPeople(readPeopleFilters()); toast('Теперь вы друзья.');
+    }
+    else if (action === 'decline-friend-request' || action === 'remove-friend') {
+      await api(`/api/friends/${encodeURIComponent(target.dataset.id)}`, { method: 'DELETE' });
+      await loadPeople(readPeopleFilters()); toast(action === 'remove-friend' ? 'Пользователь удалён из друзей.' : 'Заявка отклонена.');
+    }
     else if (action === 'clear-friends-search') {
       document.querySelectorAll('[data-role="friends-filter"]').forEach((input) => { input.value = ''; });
       const globalSearch = document.querySelector('[data-role="global-search"]'); if (globalSearch) globalSearch.value = '';
       await loadPeople(readPeopleFilters());
     }
+    else if (action === 'choose-avatar') document.querySelector('[data-role="avatar-file"]')?.click();
     else if (action === 'choose-message-image') document.querySelector('[data-role="message-image-file"]')?.click();
     else if (action === 'start-recording') await toggleRecording();
     else if (action === 'like-post') await togglePostLike(target.dataset.id);
@@ -1297,7 +1576,7 @@ root.addEventListener('input', (event) => {
     clearTimeout(state.searchTimer);
     state.searchTimer = setTimeout(() => applyGlobalSearch(target.value), 220);
   }
-  if (target.matches('[data-role="friends-filter"]')) {
+  if (target.matches('[data-role="friends-filter"]') && target.tagName !== 'SELECT') {
     clearTimeout(state.searchTimer);
     state.searchTimer = setTimeout(() => loadPeople(readPeopleFilters()).catch((error) => showPageError('friends', error.message)), 220);
   }
@@ -1310,6 +1589,11 @@ root.addEventListener('input', (event) => {
 
 root.addEventListener('change', async (event) => {
   const input = event.target;
+  if (input.matches('[data-role="friends-filter"]') && input.tagName === 'SELECT') {
+    clearTimeout(state.searchTimer);
+    void loadPeople(readPeopleFilters()).catch((error) => showPageError('friends', error.message));
+    return;
+  }
   try {
     if (input.matches('[data-role="avatar-file"]')) {
       const file = input.files?.[0]; if (!file) return;
@@ -1320,7 +1604,8 @@ root.addEventListener('change', async (event) => {
       const draft = await saveDraft(file); if (state.postDraft) disposeDraft(state.postDraft); state.postDraft = draft;
       const preview = document.querySelector('[data-role="post-preview"]'); if (preview) { preview.hidden = false; preview.src = draft.url; }
     } else if (input.matches('[data-role="message-image-file"]')) {
-      const file = input.files?.[0]; input.value = ''; if (file) await sendChatMessage('', file, 'image');
+      const file = input.files?.[0]; input.value = '';
+      if (file) await sendChatMessage(state.pageParts.chats?.messageInput?.value || '', file, 'image');
     } else if (input.matches('[data-role="track-file"]')) {
       const file = input.files?.[0]; input.value = ''; if (!file) return;
       await validateFile(file, 'audio'); state.trackDraft = await saveDraft(file); openTrackModal();
@@ -1400,18 +1685,11 @@ function connectRealtime() {
   socket.on('connect_error', () => toast('Не удалось подключить обновления чатов.'));
   socket.on('presence:update', ({ userId, online }) => {
     for (const chat of state.chatList) if (chat.peer.id === userId) chat.peer.online = online;
-    for (const user of state.users) if (user.id === userId) user.online = online;
-    renderChatList(); if (state.activePage === 'friends') renderPeople();
+    for (const user of [...state.users, ...state.friends, ...state.incomingRequests]) if (user.id === userId) user.online = online;
+    renderChatList(); if (state.activePage === 'friends') { renderFriendSections(); renderPeople(); }
     if (state.currentPeer?.id === userId) { const status = document.querySelector('.conversation-name span'); if (status) status.textContent = online ? 'в сети' : `@${state.currentPeer.username}`; }
   });
-  socket.on('message:new', async (row) => {
-    const peerId = row.senderId === state.user.id ? row.recipientId : row.senderId;
-    if (state.currentPeer?.id === peerId && state.activePage === 'chats') {
-      if (state.activeMessages.some((item) => item.id === row.id)) return;
-      const item = await decryptMessageRow(row, state.currentPeer); state.activeMessages.push(item); renderMessageList();
-    }
-    await refreshChats().catch(() => {});
-  });
+  socket.on('message:new', (row) => { void receiveSocketMessage(row).catch((error) => console.warn('Не удалось обновить переписку:', error)); });
   socket.on('chat:typing', ({ userId, typing }) => {
     state.typingPeerId = typing ? userId : null;
     if (state.activePage === 'chats' && state.currentPeer?.id === userId) renderMessageList();
@@ -1440,11 +1718,11 @@ async function logout() {
   closeModal();
   for (const draft of [state.postDraft, state.trackDraft, state.clipDraft, state.profileAvatarDraft]) disposeDraft(draft);
   try { await removePrivateKey(state.user.id); } catch { /* The session is revoked even if local cleanup is unavailable. */ }
-  revokeUrls();
+  revokeUrls(); state.peopleLoadToken++;
   Object.assign(state, {
     user: null, privateKey: null, keyBackup: null, currentPeer: null, currentUserProfile: null,
-    chatList: [], users: [], usersQuery: '', posts: [], profilePosts: [], tracks: [], clips: [], activeMessages: [],
-    postDraft: null, trackDraft: null, clipDraft: null, profileAvatarDraft: null, typingPeerId: null,
+    chatList: [], users: [], friends: [], incomingRequests: [], usersQuery: '', posts: [], profilePosts: [], tracks: [], clips: [], activeMessages: [], pendingMessageIds: new Set(),
+    postDraft: null, trackDraft: null, clipDraft: null, profileAvatarDraft: null, typingPeerId: null, friendsFinderOpen: false,
     expandedPostId: null, expandedClipId: null, openPostMenuId: null, activePage: 'chats'
   });
   showAuth({ mode: 'login', hasAccounts: true });

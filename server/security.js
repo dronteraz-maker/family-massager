@@ -70,8 +70,11 @@ function normalizeLogin(value) {
 }
 
 const PROFILE_FIELD_LIMITS = Object.freeze({
-  bio: 600, city: 100, birthDate: 10, education: 160, work: 160, interests: 240
+  bio: 600, city: 100, birthDate: 10, school: 160, education: 160, work: 160, interests: 240
 });
+const GENDER_VALUES = new Set(['female', 'male', 'other']);
+const MESSAGE_PRIVACY_VALUES = new Set(['everyone', 'friends', 'nobody']);
+const PROFILE_VISIBILITY_VALUES = new Set(['public', 'friends']);
 function validateProfileFields(input = {}, { partial = false } = {}) {
   const fields = {};
   for (const [key, maxLength] of Object.entries(PROFILE_FIELD_LIMITS)) {
@@ -86,6 +89,29 @@ function validateProfileFields(input = {}, { partial = false } = {}) {
         throw new Error('Укажите корректную дату рождения не позднее сегодняшнего дня.');
       }
     }
+    fields[key] = value;
+  }
+  if (!partial || Object.hasOwn(input, 'gender')) {
+    const rawGender = input.gender;
+    if (rawGender !== undefined && typeof rawGender !== 'string') throw new Error('Выберите пол.');
+    const gender = (rawGender ?? '').trim();
+    if (rawGender !== undefined && !gender) throw new Error('Выберите пол.');
+    if (gender && !GENDER_VALUES.has(gender)) throw new Error('Выберите один из вариантов пола.');
+    fields.gender = gender;
+  }
+  return fields;
+}
+
+function validatePrivacySettings(input = {}, { partial = false } = {}) {
+  const fields = {};
+  const definitions = [
+    ['messagePrivacy', MESSAGE_PRIVACY_VALUES, 'everyone', 'Некорректное ограничение сообщений.'],
+    ['profileVisibility', PROFILE_VISIBILITY_VALUES, 'public', 'Некорректная видимость профиля.']
+  ];
+  for (const [key, allowed, fallback, error] of definitions) {
+    if (partial && !Object.hasOwn(input, key)) continue;
+    const value = input[key] === undefined ? fallback : input[key];
+    if (typeof value !== 'string' || !allowed.has(value)) throw new Error(error);
     fields[key] = value;
   }
   return fields;
@@ -105,9 +131,11 @@ function validateRegistration(input = {}) {
   const publicKey = validatePublicKey(input.publicKey);
   const keyBackup = validateKeyBackup(input.keyBackup);
   const profile = validateProfileFields(input);
+  const privacy = validatePrivacySettings(input);
   if (!profile.city) throw new Error('Укажите город — это поле обязательно для регистрации.');
   if (!profile.birthDate) throw new Error('Укажите дату рождения — это поле обязательно для регистрации.');
-  return { fullName, username, login, password, publicKey, keyBackup, ...profile };
+  if (!profile.gender) throw new Error('Выберите пол — это поле обязательно для регистрации.');
+  return { fullName, username, login, password, publicKey, keyBackup, ...profile, ...privacy };
 }
 
 function validatePublicKey(value) {
@@ -135,9 +163,14 @@ function validateKeyBackup(value) {
 function validateMessageEnvelope(input = {}) {
   const iv = String(input.iv || '');
   const ciphertext = String(input.ciphertext || '');
+  const clientMessageId = input.clientMessageId === undefined || input.clientMessageId === null || input.clientMessageId === ''
+    ? null : String(input.clientMessageId);
   if (!/^[A-Za-z0-9_-]{16}$/.test(iv)) throw new Error('Некорректный IV сообщения.');
   if (!/^[A-Za-z0-9_-]{20,65536}$/.test(ciphertext)) throw new Error('Сообщение пустое или слишком большое.');
-  return { iv, ciphertext };
+  if (clientMessageId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clientMessageId)) {
+    throw new Error('Некорректный идентификатор сообщения.');
+  }
+  return { iv, ciphertext, clientMessageId };
 }
 
 module.exports = {
@@ -153,6 +186,7 @@ module.exports = {
   parseCookies,
   normalizeLogin,
   validateProfileFields,
+  validatePrivacySettings,
   validateRegistration,
   validatePublicKey,
   validateKeyBackup,

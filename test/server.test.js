@@ -41,7 +41,8 @@ const registration = (name, username, login, seed, identity) => ({
   publicKey: identity?.publicKey || makePublicKey(seed),
   keyBackup: identity?.keyBackup || makeKeyBackup(seed),
   city: 'Ростов-на-Дону',
-  birthDate: '1992-06-14'
+  birthDate: '1992-06-14',
+  gender: 'female'
 });
 
 async function createTestApplication(t) {
@@ -105,13 +106,22 @@ test('empty database, register two accounts, authenticate, find and message each
     aliceIdentity.privateKey, bobIdentity.publicKey, a.payload.user.id, b.payload.user.id, originalMessage
   );
   const { iv, ciphertext } = envelope;
-  const sent = await request('/api/messages', {
-    cookie: cookieA,
-    method: 'POST',
-    body: { recipientId: b.payload.user.id, iv, ciphertext }
-  });
+  const clientMessageId = crypto.randomUUID();
+  const messageBody = { recipientId: b.payload.user.id, iv, ciphertext, clientMessageId };
+  const sent = await request('/api/messages', { cookie: cookieA, method: 'POST', body: messageBody });
   assert.equal(sent.response.status, 201);
   assert.equal(sent.payload.message.ciphertext, ciphertext);
+  const retried = await request('/api/messages', { cookie: cookieA, method: 'POST', body: messageBody });
+  assert.equal(retried.response.status, 200);
+  assert.equal(retried.payload.duplicate, true);
+  assert.equal(retried.payload.message.id, sent.payload.message.id);
+  const reusedId = await request('/api/messages', {
+    cookie: cookieA, method: 'POST',
+    body: { ...messageBody, ciphertext: `${ciphertext.slice(0, -1)}${ciphertext.endsWith('A') ? 'B' : 'A'}` }
+  });
+  assert.equal(reusedId.response.status, 400);
+  assert.equal(reusedId.payload.error.code, 'INVALID_MESSAGE');
+  assert.equal(application.store.db.prepare('SELECT COUNT(*) AS count FROM messages').get().count, 1);
   const stored = application.store.db.prepare('SELECT iv,ciphertext FROM messages').get();
   assert.deepEqual({ ...stored }, { iv, ciphertext });
   assert.equal(Object.hasOwn(stored, 'plaintext'), false);
@@ -250,12 +260,13 @@ test('registration requires city and valid birth date', async (t) => {
   for (const body of [
     { ...registration('Город пропущен', 'no_city', 'no-city@example.test', 81), city: '' },
     { ...registration('Дата пропущена', 'no_birth', 'no-birth@example.test', 82), birthDate: '' },
-    { ...registration('Дата некорректна', 'bad_birth', 'bad-birth@example.test', 83), birthDate: '1992-02-30' }
+    { ...registration('Дата некорректна', 'bad_birth', 'bad-birth@example.test', 83), birthDate: '1992-02-30' },
+    { ...registration('Пол пропущен', 'no_gender', 'no-gender@example.test', 85), gender: '' }
   ]) {
     const response = await request('/api/auth/register', { method: 'POST', body });
     assert.equal(response.response.status, 400);
     assert.equal(response.payload.error.code, 'INVALID_REGISTRATION');
-    assert.match(response.payload.error.message, /город|дату рождения/i);
+    assert.match(response.payload.error.message, /город|дату рождения|пол/i);
   }
   const valid = await request('/api/auth/register', {
     method: 'POST', body: registration('Анна Обязательная', 'anna_required', 'anna-required@example.test', 84)
@@ -263,6 +274,9 @@ test('registration requires city and valid birth date', async (t) => {
   assert.equal(valid.response.status, 201);
   assert.equal(valid.payload.user.city, 'Ростов-на-Дону');
   assert.equal(valid.payload.user.birthDate, '1992-06-14');
+  assert.equal(valid.payload.user.gender, 'female');
+  assert.equal(valid.payload.user.messagePrivacy, 'everyone');
+  assert.equal(valid.payload.user.profileVisibility, 'public');
 });
 
 test('profile fields are validated, searchable and editable; post actions enforce ownership', async (t) => {
@@ -271,13 +285,16 @@ test('profile fields are validated, searchable and editable; post actions enforc
     method: 'POST', body: {
       ...registration('Мария Ковалева', 'maria_k', 'maria@example.test', 61),
       bio: 'Люблю прогулки и книги', city: 'Ростов-на-Дону', birthDate: '1992-06-14',
-      education: 'Южный федеральный университет', work: 'Инженер', interests: 'Книги, музыка'
+      gender: 'female', school: 'МБОУ СОШ № 12', education: 'Южный федеральный университет',
+      work: 'Инженер', interests: 'Книги, музыка'
     }
   });
   assert.equal(author.response.status, 201);
   const authorCookie = cookieFrom(author.response);
   assert.equal(author.payload.user.city, 'Ростов-на-Дону');
   assert.equal(author.payload.user.birthDate, '1992-06-14');
+  assert.equal(author.payload.user.gender, 'female');
+  assert.equal(author.payload.user.school, 'МБОУ СОШ № 12');
   assert.equal(author.payload.user.education, 'Южный федеральный университет');
 
   const viewer = await request('/api/auth/register', {
@@ -292,7 +309,7 @@ test('profile fields are validated, searchable and editable; post actions enforc
   }
   for (const [field, value] of [
     ['firstName', 'МАР'], ['lastName', 'КОВ'], ['username', '@MARIA_K'], ['city', 'РОСТОВ'],
-    ['education', 'ФЕДЕРАЛЬНЫЙ'], ['work', 'ИНЖЕНЕР']
+    ['gender', 'female'], ['school', 'СОШ № 12'], ['education', 'ФЕДЕРАЛЬНЫЙ'], ['work', 'ИНЖЕНЕР']
   ]) {
     const results = await request(`/api/users?${field}=${encodeURIComponent(value)}`, { cookie: viewerCookie });
     assert.equal(results.response.status, 200);
@@ -307,15 +324,20 @@ test('profile fields are validated, searchable and editable; post actions enforc
 
   const updated = await request('/api/profile', {
     cookie: authorCookie, method: 'PATCH', body: {
-      bio: '<b>текст, а не HTML</b>', city: 'Казань', birthDate: '1992-06-14',
-      education: 'КФУ', work: 'Архитектор', interests: 'Бег и театр', status: 'На связи'
+      bio: '<b>текст, а не HTML</b>', city: 'Казань', birthDate: '1992-06-14', gender: 'male',
+      school: 'Лицей № 3', education: 'КФУ', work: 'Архитектор', interests: 'Бег и театр', status: 'На связи',
+      messagePrivacy: 'friends', profileVisibility: 'public'
     }
   });
   assert.equal(updated.response.status, 200);
   assert.equal(updated.payload.user.bio, '<b>текст, а не HTML</b>');
   assert.equal(updated.payload.user.city, 'Казань');
+  assert.equal(updated.payload.user.gender, 'male');
+  assert.equal(updated.payload.user.school, 'Лицей № 3');
+  assert.equal(updated.payload.user.messagePrivacy, 'friends');
   assert.equal(updated.payload.user.status, 'На связи');
   assert.equal((await request('/api/users?q=%D0%9A%D0%B0%D0%B7%D0%B0%D0%BD%D1%8C', { cookie: viewerCookie })).payload.users[0].city, 'Казань');
+  assert.equal((await request('/api/users?q=%D0%9B%D0%B8%D1%86%D0%B5%D0%B9', { cookie: viewerCookie })).payload.users[0].school, 'Лицей № 3');
   const tooLong = await request('/api/profile', { cookie: authorCookie, method: 'PATCH', body: { bio: 'x'.repeat(601) } });
   assert.equal(tooLong.response.status, 400);
   assert.equal(tooLong.payload.error.code, 'INVALID_PROFILE');
@@ -365,6 +387,122 @@ test('profile fields are validated, searchable and editable; post actions enforc
   assert.equal(application.store.db.prepare('SELECT 1 FROM media WHERE id=?').get(mediaId), undefined);
 });
 
+test('friend requests, mutual acceptance and friendship removal persist in SQLite', async (t) => {
+  const { application, request } = await createTestApplication(t);
+  const alice = await request('/api/auth/register', { method: 'POST', body: registration('Анна Другова', 'anna_friend', 'friend-a@example.test', 91) });
+  const bob = await request('/api/auth/register', { method: 'POST', body: registration('Борис Другов', 'boris_friend', 'friend-b@example.test', 92) });
+  const carol = await request('/api/auth/register', { method: 'POST', body: registration('Вера Другова', 'vera_friend', 'friend-c@example.test', 93) });
+  const cookieAlice = cookieFrom(alice.response); const cookieBob = cookieFrom(bob.response); const cookieCarol = cookieFrom(carol.response);
+
+  const first = await request(`/api/friends/${bob.payload.user.id}/request`, { cookie: cookieAlice, method: 'POST', body: {} });
+  assert.equal(first.response.status, 201);
+  assert.equal(first.payload.status, 'pending-outgoing');
+  const duplicate = await request(`/api/friends/${bob.payload.user.id}/request`, { cookie: cookieAlice, method: 'POST', body: {} });
+  assert.equal(duplicate.response.status, 200);
+  assert.equal(application.store.db.prepare('SELECT COUNT(*) AS count FROM friendships').get().count, 1);
+
+  const bobFriendsBeforeAccepting = await request('/api/friends', { cookie: cookieBob });
+  assert.deepEqual(bobFriendsBeforeAccepting.payload.incomingRequests.map((user) => user.id), [alice.payload.user.id]);
+  assert.equal(bobFriendsBeforeAccepting.payload.users.find((user) => user.id === alice.payload.user.id).friendshipStatus, 'pending-incoming');
+  const mutual = await request(`/api/friends/${alice.payload.user.id}/request`, { cookie: cookieBob, method: 'POST', body: {} });
+  assert.equal(mutual.response.status, 200);
+  assert.equal(mutual.payload.status, 'accepted');
+  assert.equal((await request('/api/friends', { cookie: cookieAlice })).payload.friends[0].id, bob.payload.user.id);
+
+  const carolRequest = await request(`/api/friends/${carol.payload.user.id}/request`, { cookie: cookieAlice, method: 'POST', body: {} });
+  assert.equal(carolRequest.payload.status, 'pending-outgoing');
+  const accepted = await request(`/api/friends/${alice.payload.user.id}/accept`, { cookie: cookieCarol, method: 'POST', body: {} });
+  assert.equal(accepted.response.status, 200);
+  assert.equal(accepted.payload.status, 'accepted');
+  assert.equal(application.store.db.prepare("SELECT COUNT(*) AS count FROM friendships WHERE status='accepted'").get().count, 2);
+
+  const removed = await request(`/api/friends/${bob.payload.user.id}`, { cookie: cookieAlice, method: 'DELETE' });
+  assert.equal(removed.response.status, 200);
+  assert.equal((await request('/api/friends', { cookie: cookieAlice })).payload.friends.map((user) => user.id).includes(bob.payload.user.id), false);
+  assert.equal(application.store.db.prepare('SELECT 1 FROM friendships WHERE user_a_id=? OR user_b_id=?').get(bob.payload.user.id, bob.payload.user.id), undefined);
+});
+
+test('profile privacy is persisted, hides private profiles and blocks messages server-side', async (t) => {
+  const { application, request } = await createTestApplication(t);
+  const sender = await request('/api/auth/register', { method: 'POST', body: registration('Ирина Сообщаева', 'irina_sender', 'privacy-a@example.test', 101) });
+  const recipient = await request('/api/auth/register', { method: 'POST', body: { ...registration('Павел Закрытый', 'pavel_private', 'privacy-b@example.test', 102), bio: 'Личная анкета', school: 'Школа № 8' } });
+  const senderCookie = cookieFrom(sender.response); const recipientCookie = cookieFrom(recipient.response);
+
+  const privateSettings = await request('/api/profile', {
+    cookie: recipientCookie, method: 'PATCH', body: { messagePrivacy: 'friends', profileVisibility: 'friends' }
+  });
+  assert.equal(privateSettings.response.status, 200);
+  assert.equal(privateSettings.payload.user.messagePrivacy, 'friends');
+  assert.equal(privateSettings.payload.user.profileVisibility, 'friends');
+  const privatePost = await request('/api/posts', {
+    cookie: recipientCookie, method: 'POST', body: { content: 'Публикация только для друзей.' }
+  });
+  assert.equal(privatePost.response.status, 201);
+  assert.deepEqual((await request('/api/posts', { cookie: senderCookie })).payload.posts, []);
+  assert.equal((await request('/api/posts?mine=1', { cookie: recipientCookie })).payload.posts[0].id, privatePost.payload.post.id);
+  assert.deepEqual((await request('/api/users', { cookie: senderCookie })).payload.users, []);
+  const hiddenProfile = await request(`/api/users/${recipient.payload.user.id}`, { cookie: senderCookie });
+  assert.equal(hiddenProfile.response.status, 404);
+
+  const envelope = { iv: 'AAAAAAAAAAAAAAAA', ciphertext: 'AAAAAAAAAAAAAAAAAAAAAA' };
+  const blocked = await request('/api/messages', {
+    cookie: senderCookie, method: 'POST', body: { recipientId: recipient.payload.user.id, ...envelope }
+  });
+  assert.equal(blocked.response.status, 403);
+  assert.equal(blocked.payload.error.code, 'MESSAGING_RESTRICTED');
+  const redactedConversation = await request(`/api/messages/${recipient.payload.user.id}`, { cookie: senderCookie });
+  assert.equal(redactedConversation.payload.canSend, false);
+  assert.equal(redactedConversation.payload.peer.bio, '');
+
+  const incoming = await request(`/api/friends/${recipient.payload.user.id}/request`, { cookie: senderCookie, method: 'POST', body: {} });
+  assert.equal(incoming.payload.status, 'pending-outgoing');
+  const friendRequest = await request('/api/friends', { cookie: recipientCookie });
+  assert.equal(friendRequest.payload.incomingRequests[0].id, sender.payload.user.id);
+  assert.equal(friendRequest.payload.incomingRequests[0].bio, '');
+  const accepted = await request(`/api/friends/${sender.payload.user.id}/accept`, { cookie: recipientCookie, method: 'POST', body: {} });
+  assert.equal(accepted.response.status, 200);
+
+  const visibleProfile = await request(`/api/users/${recipient.payload.user.id}`, { cookie: senderCookie });
+  assert.equal(visibleProfile.response.status, 200);
+  assert.equal(visibleProfile.payload.user.bio, 'Личная анкета');
+  assert.equal(visibleProfile.payload.user.school, 'Школа № 8');
+  assert.equal(visibleProfile.payload.user.canMessage, true);
+  assert.deepEqual((await request('/api/posts', { cookie: senderCookie })).payload.posts.map((post) => post.id), [privatePost.payload.post.id]);
+  const allowed = await request('/api/messages', {
+    cookie: senderCookie, method: 'POST', body: { recipientId: recipient.payload.user.id, ...envelope, clientMessageId: crypto.randomUUID() }
+  });
+  assert.equal(allowed.response.status, 201);
+
+  const nobody = await request('/api/profile', { cookie: recipientCookie, method: 'PATCH', body: { messagePrivacy: 'nobody' } });
+  assert.equal(nobody.response.status, 200);
+  assert.equal((await request('/api/session', { cookie: recipientCookie })).payload.user.messagePrivacy, 'nobody');
+  const blockedAfterPrivacyChange = await request('/api/messages', {
+    cookie: senderCookie, method: 'POST', body: { recipientId: recipient.payload.user.id, ...envelope, clientMessageId: crypto.randomUUID() }
+  });
+  assert.equal(blockedAfterPrivacyChange.response.status, 403);
+  assert.equal((await request(`/api/messages/${recipient.payload.user.id}`, { cookie: senderCookie })).payload.canSend, false);
+  const invalidPrivacy = await request('/api/profile', { cookie: recipientCookie, method: 'PATCH', body: { messagePrivacy: 'anyone' } });
+  assert.equal(invalidPrivacy.response.status, 400);
+  const friendshipRemoved = await request(`/api/friends/${recipient.payload.user.id}`, { cookie: senderCookie, method: 'DELETE' });
+  assert.equal(friendshipRemoved.response.status, 200);
+  assert.deepEqual((await request('/api/posts', { cookie: senderCookie })).payload.posts, []);
+  assert.equal((await request(`/api/users/${recipient.payload.user.id}`, { cookie: senderCookie })).response.status, 404);
+  assert.equal(application.store.db.prepare('SELECT COUNT(*) AS count FROM messages').get().count, 1);
+});
+
+test('local autocomplete references include Russian cities, regions, abbreviations and DGTU branches', async () => {
+  const cities = JSON.parse(await readFile(path.join(__dirname, '..', 'public', 'data', 'russian-cities.json'), 'utf8'));
+  const institutions = JSON.parse(await readFile(path.join(__dirname, '..', 'public', 'data', 'institutions.json'), 'utf8'));
+  assert.ok(cities.length > 1_000);
+  assert.ok(cities.every((item) => item.name && item.region));
+  assert.ok(cities.some((item) => item.name === 'Ростов-на-Дону' && item.region === 'Ростовская область'));
+  const dgtu = institutions.filter((item) => /ДГТУ/.test(`${item.name} ${(item.aliases || []).join(' ')}`));
+  assert.ok(dgtu.some((item) => item.aliases.includes('ДГТУ')));
+  assert.ok(dgtu.some((item) => item.name.includes('Азов')));
+  assert.ok(dgtu.some((item) => item.name.includes('Шахтин')));
+  assert.ok(institutions.some((item) => item.type === 'school' && item.aliases.includes('МБОУ СОШ')));
+});
+
 test('existing SQLite user tables receive an idempotent profile/search migration', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'pulse-profile-migration-'));
   const filename = path.join(directory, 'legacy.sqlite');
@@ -384,12 +522,19 @@ test('existing SQLite user tables receive an idempotent profile/search migration
   let store;
   try {
     store = createStore(filename);
-    const expectedColumns = ['search_text', 'bio', 'city', 'birth_date', 'education', 'work', 'interests'];
+    const expectedColumns = ['search_text', 'bio', 'city', 'birth_date', 'gender', 'school', 'education', 'work', 'interests', 'message_privacy', 'profile_visibility'];
     const columns = store.db.prepare('PRAGMA table_info(users)').all().map((column) => column.name);
     for (const column of expectedColumns) assert.ok(columns.includes(column), `missing migrated column ${column}`);
+    const messageColumns = store.db.prepare('PRAGMA table_info(messages)').all().map((column) => column.name);
+    assert.ok(messageColumns.includes('client_message_id'));
+    assert.ok(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='friendships'").get());
     const profile = store.getProfile('legacy-id');
     assert.equal(profile.bio, '');
     assert.equal(profile.city, '');
+    assert.equal(profile.gender, '');
+    assert.equal(profile.school, '');
+    assert.equal(profile.messagePrivacy, 'everyone');
+    assert.equal(profile.profileVisibility, 'public');
     assert.equal(profile.status, 'Старый статус');
     assert.deepEqual(store.searchUsers('legacy_user', 'someone-else', new Set()).map((user) => user.username), ['legacy_user']);
     store.close(); store = null;

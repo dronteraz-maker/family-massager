@@ -8,7 +8,7 @@ const { Server } = require('socket.io');
 const { createStore } = require('./server/store');
 const {
   hashPassword, hashPasswordAsync, verifyPasswordAsync, sha256, createSessionToken, parseCookies,
-  normalizeLogin, validateProfileFields, validateRegistration, validateMessageEnvelope, SESSION_TTL_MS
+  normalizeLogin, validateProfileFields, validatePrivacySettings, validateRegistration, validateMessageEnvelope, SESSION_TTL_MS
 } = require('./server/security');
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -203,8 +203,9 @@ function createApplication(options = {}) {
         fullName: input.fullName, username: input.username, login: input.login,
         passwordSalt: passwordRecord.salt, passwordHash: passwordRecord.hash, passwordIterations: passwordRecord.iterations,
         publicKey: input.publicKey, keyBackup: input.keyBackup, avatar,
-        bio: input.bio, city: input.city, birthDate: input.birthDate,
-        education: input.education, work: input.work, interests: input.interests
+        bio: input.bio, city: input.city, birthDate: input.birthDate, gender: input.gender, school: input.school,
+        education: input.education, work: input.work, interests: input.interests,
+        messagePrivacy: input.messagePrivacy, profileVisibility: input.profileVisibility
       });
       const token = createSessionToken();
       store.createSession(user.id, token);
@@ -244,20 +245,47 @@ function createApplication(options = {}) {
 
   app.get('/api/users', requireAuth, (req, res) => {
     const filters = {};
-    for (const key of ['firstName', 'lastName', 'username', 'city', 'education', 'work']) {
+    for (const key of ['firstName', 'lastName', 'username', 'city', 'gender', 'school', 'education', 'work']) {
       if (typeof req.query[key] === 'string') filters[key] = req.query[key];
     }
     const criteria = Object.values(filters).some((value) => value.trim()) ? filters : String(req.query.q || '');
     res.json({ users: store.searchUsers(criteria, req.user.id, onlineSet) });
   });
+  app.get('/api/friends', requireAuth, (req, res) => {
+    res.json(store.listFriends(req.user.id, onlineSet));
+  });
   app.get('/api/users/:id', requireAuth, (req, res) => {
-    const user = store.getProfile(req.params.id, onlineSet.has(req.params.id));
-    if (!user || user.id === req.user.id) return jsonError(res, 404, 'Пользователь не найден.', 'USER_NOT_FOUND');
+    const user = store.getProfileForViewer(req.user.id, req.params.id, onlineSet.has(req.params.id));
+    if (!user || user.id === req.user.id) return jsonError(res, 404, 'Пользователь не найден или закрыл профиль.', 'USER_NOT_FOUND');
     res.json({ user });
+  });
+  app.post('/api/friends/:userId/request', requireAuth, (req, res) => {
+    const peerId = String(req.params.userId || '');
+    const previous = store.getFriendshipStatus(req.user.id, peerId);
+    const status = store.requestFriend(req.user.id, peerId);
+    if (status === 'invalid') return jsonError(res, 404, 'Пользователь не найден.', 'USER_NOT_FOUND');
+    const created = previous === 'none' && status === 'pending-outgoing';
+    return res.status(created ? 201 : 200).json({ status });
+  });
+  app.post('/api/friends/:userId/accept', requireAuth, (req, res) => {
+    const peerId = String(req.params.userId || '');
+    if (!store.getAccount(peerId) || peerId === req.user.id) return jsonError(res, 404, 'Заявка не найдена.', 'FRIEND_REQUEST_NOT_FOUND');
+    if (!store.acceptFriendRequest(req.user.id, peerId)) return jsonError(res, 409, 'Входящая заявка не найдена или уже обработана.', 'FRIEND_REQUEST_NOT_FOUND');
+    res.json({ status: 'accepted' });
+  });
+  app.delete('/api/friends/:userId', requireAuth, (req, res) => {
+    const peerId = String(req.params.userId || '');
+    if (!store.getAccount(peerId) || peerId === req.user.id) return jsonError(res, 404, 'Связь не найдена.', 'FRIENDSHIP_NOT_FOUND');
+    const removed = store.removeFriendship(req.user.id, peerId);
+    if (!removed) return jsonError(res, 404, 'Заявка или дружба не найдена.', 'FRIENDSHIP_NOT_FOUND');
+    res.json({ removed: true });
   });
   app.patch('/api/profile', requireAuth, (req, res) => {
     let updates;
-    try { updates = validateProfileFields(req.body || {}, { partial: true }); }
+    try {
+      updates = validateProfileFields(req.body || {}, { partial: true });
+      Object.assign(updates, validatePrivacySettings(req.body || {}, { partial: true }));
+    }
     catch (error) { return jsonError(res, 400, error.message, 'INVALID_PROFILE'); }
     if (Object.hasOwn(req.body || {}, 'status')) {
       if (typeof req.body.status !== 'string') return jsonError(res, 400, 'Статус должен быть текстом.', 'INVALID_STATUS');
@@ -278,21 +306,22 @@ function createApplication(options = {}) {
 
   app.get('/api/chats', requireAuth, (req, res) => res.json({ chats: store.listChats(req.user.id, onlineSet) }));
   app.get('/api/messages/:peerId', requireAuth, (req, res) => {
-    const peer = store.getProfile(req.params.peerId, onlineSet.has(req.params.peerId));
+    const peer = store.getProfileForViewer(req.user.id, req.params.peerId, onlineSet.has(req.params.peerId), { allowPrivateIdentity: true });
     if (!peer || peer.id === req.user.id) return jsonError(res, 404, 'Диалог не найден.', 'PEER_NOT_FOUND');
     const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 100));
-    res.json({ peer, messages: store.listMessages(req.user.id, peer.id, limit) });
+    res.json({ peer, canSend: store.canMessage(req.user.id, peer.id), messages: store.listMessages(req.user.id, peer.id, limit) });
   });
   app.post('/api/messages', requireAuth, messageLimit, (req, res) => {
     try {
       const recipientId = String(req.body?.recipientId || '');
       if (!recipientId || recipientId === req.user.id || !store.getAccount(recipientId)) return jsonError(res, 404, 'Получатель не найден.', 'RECIPIENT_NOT_FOUND');
+      if (!store.canMessage(req.user.id, recipientId)) return jsonError(res, 403, 'Этот пользователь ограничил, кто может ему писать.', 'MESSAGING_RESTRICTED');
       const envelope = validateMessageEnvelope(req.body);
       const attachmentId = req.body.attachmentId ? String(req.body.attachmentId) : null;
       if (attachmentId && !store.userOwnsMedia(req.user.id, attachmentId, 'encrypted', true)) return jsonError(res, 400, 'Зашифрованное вложение не найдено.', 'INVALID_ATTACHMENT');
-      const message = store.createMessage({ id: crypto.randomUUID(), senderId: req.user.id, recipientId, ...envelope, attachmentId });
-      io.to(`user:${req.user.id}`).to(`user:${recipientId}`).emit('message:new', message);
-      return res.status(201).json({ message });
+      const result = store.createMessage({ id: crypto.randomUUID(), senderId: req.user.id, recipientId, ...envelope, attachmentId });
+      if (result.created) io.to(`user:${req.user.id}`).to(`user:${recipientId}`).emit('message:new', result.message);
+      return res.status(result.created ? 201 : 200).json({ message: result.message, duplicate: !result.created });
     } catch (error) {
       return jsonError(res, 400, error.message || 'Не удалось отправить сообщение.', 'INVALID_MESSAGE');
     }
@@ -451,7 +480,7 @@ function createApplication(options = {}) {
     socket.on('chat:typing', (payload) => {
       const recipientId = typeof payload === 'string' ? payload : payload?.recipientId;
       const typing = typeof payload === 'object' && Boolean(payload?.typing);
-      if (typeof recipientId === 'string' && recipientId !== userId && store.getAccount(recipientId)) {
+      if (typeof recipientId === 'string' && recipientId !== userId && store.getAccount(recipientId) && store.canMessage(userId, recipientId)) {
         io.to(`user:${recipientId}`).emit('chat:typing', { userId, typing });
       }
     });
