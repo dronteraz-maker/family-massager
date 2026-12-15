@@ -296,7 +296,7 @@ function createApplication(options = {}) {
     if (created) {
       const requester = store.getProfileForViewer(peerId, req.user.id, onlineSet.has(req.user.id), { allowPrivateIdentity: true });
       io.to(`user:${peerId}`).emit('friend-request:new', { user: requester && {
-        id: requester.id, fullName: requester.fullName, username: requester.username, avatarUrl: requester.avatarUrl, status: requester.status
+        id: requester.id, fullName: requester.fullName, username: requester.username, avatarUrl: requester.avatarUrl, status: requester.status, pulseVerified: requester.pulseVerified
       } });
     } else if (status === 'accepted' && previous !== 'accepted') {
       io.to(`user:${req.user.id}`).to(`user:${peerId}`).emit('friendship:update', { status: 'accepted' });
@@ -325,12 +325,6 @@ function createApplication(options = {}) {
       Object.assign(updates, validatePrivacySettings(req.body || {}, { partial: true }));
     }
     catch (error) { return jsonError(res, 400, error.message, 'INVALID_PROFILE'); }
-    if (Object.hasOwn(req.body || {}, 'status')) {
-      if (typeof req.body.status !== 'string') return jsonError(res, 400, 'Статус должен быть текстом.', 'INVALID_STATUS');
-      const status = req.body.status.trim();
-      if (status.length > 160) return jsonError(res, 400, 'Статус должен быть короче 160 символов.', 'INVALID_STATUS');
-      updates.status = status;
-    }
     if (Object.hasOwn(req.body || {}, 'avatarMediaId')) {
       const id = String(req.body.avatarMediaId || '');
       if (id && !ensurePublicMedia(req, res, id, 'image')) return;
@@ -437,6 +431,30 @@ function createApplication(options = {}) {
     if (!peer || peer.id === req.user.id) return jsonError(res, 404, 'Диалог не найден.', 'PEER_NOT_FOUND');
     const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 100));
     res.json({ peer, canSend: store.canMessage(req.user.id, peer.id), messages: store.listMessages(req.user.id, peer.id, limit) });
+  });
+  app.post('/api/messages/:peerId/delivered', requireAuth, messageLimit, (req, res) => {
+    const peerId = String(req.params.peerId || '');
+    if (!peerId || peerId === req.user.id || !store.getAccount(peerId)) return jsonError(res, 404, 'Диалог не найден.', 'PEER_NOT_FOUND');
+    const messageIds = req.body?.messageIds;
+    if (!Array.isArray(messageIds) || !messageIds.length || messageIds.length > 200
+      || messageIds.some((id) => typeof id !== 'string' || id.length < 1 || id.length > 100)) {
+      return jsonError(res, 400, 'Укажите корректные сообщения для подтверждения доставки.', 'INVALID_RECEIPT');
+    }
+    const receipt = store.markMessagesDelivered(req.user.id, peerId, messageIds);
+    if (receipt.messageIds.length) io.to(`user:${peerId}`).emit('message:delivered', { recipientId: req.user.id, ...receipt });
+    res.json(receipt);
+  });
+  app.post('/api/messages/:peerId/read', requireAuth, messageLimit, (req, res) => {
+    const peerId = String(req.params.peerId || '');
+    if (!peerId || peerId === req.user.id || !store.getAccount(peerId)) return jsonError(res, 404, 'Диалог не найден.', 'PEER_NOT_FOUND');
+    const messageIds = req.body?.messageIds;
+    if (!Array.isArray(messageIds) || !messageIds.length || messageIds.length > 200
+      || messageIds.some((id) => typeof id !== 'string' || id.length < 1 || id.length > 100)) {
+      return jsonError(res, 400, 'Укажите корректные сообщения для отметки о прочтении.', 'INVALID_RECEIPT');
+    }
+    const receipt = store.markMessagesRead(req.user.id, peerId, messageIds);
+    if (receipt.messageIds.length) io.to(`user:${peerId}`).emit('message:read', { readerId: req.user.id, ...receipt });
+    res.json(receipt);
   });
   app.post('/api/messages', requireAuth, messageLimit, (req, res) => {
     try {
@@ -635,10 +653,10 @@ function createApplication(options = {}) {
   });
   app.post('/api/clips/:id/like', requireAuth, (req, res) => {
     try { res.json(store.toggleClipLike(req.params.id, req.user.id)); }
-    catch { jsonError(res, 404, 'Клип не найден.', 'CLIP_NOT_FOUND'); }
+    catch { jsonError(res, 404, 'Ритм не найден.', 'CLIP_NOT_FOUND'); }
   });
   app.post('/api/clips/:id/comments', requireAuth, (req, res) => {
-    if (!store.getClip(req.params.id, req.user.id)) return jsonError(res, 404, 'Клип не найден или недоступен.', 'CLIP_NOT_FOUND');
+    if (!store.getClip(req.params.id, req.user.id)) return jsonError(res, 404, 'Ритм не найден или недоступен.', 'CLIP_NOT_FOUND');
     const content = String(req.body?.content || '').trim();
     if (!content || content.length > 500) return jsonError(res, 400, 'Комментарий должен содержать от 1 до 500 символов.', 'INVALID_COMMENT');
     const comment = store.addClipComment(req.params.id, req.user.id, content);

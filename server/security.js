@@ -70,7 +70,7 @@ function normalizeLogin(value) {
 }
 
 const PROFILE_FIELD_LIMITS = Object.freeze({
-  bio: 600, city: 100, birthDate: 10, school: 160, education: 160, work: 160, interests: 240
+  bio: 600, city: 100, birthDate: 10, school: 160, education: 160, work: 160, interests: 240, status: 50
 });
 const GENDER_VALUES = new Set(['female', 'male', 'other']);
 const MESSAGE_PRIVACY_VALUES = new Set(['everyone', 'friends', 'nobody']);

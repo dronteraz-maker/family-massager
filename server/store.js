@@ -64,6 +64,7 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
       key_backup TEXT NOT NULL,
       avatar_media_id TEXT,
       status TEXT NOT NULL DEFAULT '',
+      pulse_verified INTEGER NOT NULL DEFAULT 0,
       bio TEXT NOT NULL DEFAULT '',
       city TEXT NOT NULL DEFAULT '',
       birth_date TEXT NOT NULL DEFAULT '',
@@ -77,6 +78,10 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
       deactivated_at INTEGER,
       created_at INTEGER NOT NULL,
       FOREIGN KEY(avatar_media_id) REFERENCES media(id) ON DELETE SET NULL
+    );
+    CREATE TABLE IF NOT EXISTS registration_counter (
+      id INTEGER PRIMARY KEY CHECK(id=1),
+      next_number INTEGER NOT NULL CHECK(next_number>=1)
     );
     CREATE TABLE IF NOT EXISTS sessions (
       token_hash TEXT PRIMARY KEY,
@@ -107,6 +112,8 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
       ciphertext TEXT NOT NULL,
       attachment_id TEXT,
       client_message_id TEXT,
+      delivered_at INTEGER,
+      read_at INTEGER,
       created_at INTEGER NOT NULL,
       FOREIGN KEY(sender_id) REFERENCES users(id) ON DELETE CASCADE,
       FOREIGN KEY(recipient_id) REFERENCES users(id) ON DELETE CASCADE,
@@ -277,13 +284,32 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
     ['gender', "TEXT NOT NULL DEFAULT ''"],
     ['message_privacy', "TEXT NOT NULL DEFAULT 'everyone'"],
     ['profile_visibility', "TEXT NOT NULL DEFAULT 'public'"],
-    ['deactivated_at', 'INTEGER']
+    ['deactivated_at', 'INTEGER'],
+    ['pulse_verified', 'INTEGER NOT NULL DEFAULT 0']
   ];
   for (const [column, definition] of migrations) {
     if (!userColumns.has(column)) db.exec(`ALTER TABLE users ADD COLUMN ${column} ${definition}`);
   }
+  if (!db.prepare('SELECT next_number FROM registration_counter WHERE id=1').get()) {
+    inTransaction(() => {
+      const registrationCounter = db.prepare('SELECT next_number FROM registration_counter WHERE id=1').get();
+      if (!registrationCounter) {
+        const earliestUsers = db.prepare('SELECT id FROM users ORDER BY created_at ASC, rowid ASC LIMIT 100').all();
+        const markVerified = db.prepare('UPDATE users SET pulse_verified=1 WHERE id=?');
+        for (const row of earliestUsers) markVerified.run(row.id);
+        db.prepare('INSERT INTO registration_counter(id,next_number) SELECT 1,COUNT(*)+1 FROM users').run();
+      }
+    });
+  }
+  const longStatuses = db.prepare("SELECT id,status FROM users WHERE status<>''").all().filter((row) => String(row.status || '').length > 50);
+  if (longStatuses.length) {
+    const trimStatus = db.prepare('UPDATE users SET status=? WHERE id=?');
+    inTransaction(() => { for (const row of longStatuses) trimStatus.run(String(row.status || '').slice(0, 50), row.id); });
+  }
   const messageColumns = new Set(db.prepare('PRAGMA table_info(messages)').all().map((column) => column.name));
   if (!messageColumns.has('client_message_id')) db.exec('ALTER TABLE messages ADD COLUMN client_message_id TEXT');
+  if (!messageColumns.has('delivered_at')) db.exec('ALTER TABLE messages ADD COLUMN delivered_at INTEGER');
+  if (!messageColumns.has('read_at')) db.exec('ALTER TABLE messages ADD COLUMN read_at INTEGER');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS messages_client_message_idx ON messages(sender_id,client_message_id) WHERE client_message_id IS NOT NULL');
   const legacyUsers = db.prepare(`SELECT id,full_name,username,bio,city,school,education,work,interests FROM users WHERE COALESCE(search_text,'') = ''`).all();
   if (legacyUsers.length) {
@@ -294,7 +320,7 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
   }
 
   const selectUser = db.prepare('SELECT * FROM users WHERE id = ?');
-  const selectProfile = db.prepare(`SELECT u.id,u.full_name,u.username,u.public_key,u.avatar_media_id,u.status,u.bio,u.city,u.birth_date,u.gender,u.school,u.education,u.work,u.interests,u.message_privacy,u.profile_visibility,u.deactivated_at,u.created_at FROM users u WHERE u.id = ?`);
+  const selectProfile = db.prepare(`SELECT u.id,u.full_name,u.username,u.public_key,u.avatar_media_id,u.status,u.pulse_verified,u.bio,u.city,u.birth_date,u.gender,u.school,u.education,u.work,u.interests,u.message_privacy,u.profile_visibility,u.deactivated_at,u.created_at FROM users u WHERE u.id = ?`);
   const mediaUrl = (id) => id ? `/api/media/${encodeURIComponent(id)}` : null;
   function publicUser(row, isOnline = false) {
     if (!row) return null;
@@ -302,7 +328,7 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
     try { publicKey = typeof row.public_key === 'string' ? JSON.parse(row.public_key) : row.public_key; } catch { publicKey = null; }
     return {
       id: row.id, fullName: row.full_name, username: row.username,
-      publicKey, avatarUrl: mediaUrl(row.avatar_media_id), status: row.status || '',
+      publicKey, avatarUrl: mediaUrl(row.avatar_media_id), status: row.status || '', pulseVerified: Boolean(row.pulse_verified),
       bio: row.bio || '', city: row.city || '', birthDate: row.birth_date || '',
       gender: row.gender || '', school: row.school || '', education: row.education || '',
       work: row.work || '', interests: row.interests || '',
@@ -440,13 +466,15 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
         if (collision) {
           const error = new Error('Этот никнейм или логин уже занят.'); error.code = 'ACCOUNT_IDENTIFIER_CONFLICT'; throw error;
         }
-        db.prepare(`INSERT INTO users(id,full_name,username,search_text,login,password_salt,password_hash,password_iterations,public_key,key_backup,bio,city,birth_date,gender,school,education,work,interests,message_privacy,profile_visibility,created_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        const registrationNumber = db.prepare('SELECT next_number FROM registration_counter WHERE id=1').get().next_number;
+        db.prepare('UPDATE registration_counter SET next_number=? WHERE id=1').run(registrationNumber + 1);
+        db.prepare(`INSERT INTO users(id,full_name,username,search_text,login,password_salt,password_hash,password_iterations,public_key,key_backup,bio,city,birth_date,gender,school,education,work,interests,message_privacy,profile_visibility,created_at,pulse_verified)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
           id, account.fullName, account.username, userSearchText(account), account.login,
           account.passwordSalt, account.passwordHash, account.passwordIterations,
           account.publicKey, account.keyBackup, account.bio || '', account.city || '', account.birthDate || '',
           account.gender || '', account.school || '', account.education || '', account.work || '', account.interests || '',
-          account.messagePrivacy || 'everyone', account.profileVisibility || 'public', createdAt
+          account.messagePrivacy || 'everyone', account.profileVisibility || 'public', createdAt, registrationNumber <= 100 ? 1 : 0
         );
         if (account.avatar) {
           const avatarId = randomUUID();
@@ -515,15 +543,15 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
       return db.prepare('DELETE FROM blocked_users WHERE blocker_id=? AND blocked_id=?').run(userId, peerId).changes > 0;
     },
     listBlockedUsers(userId) {
-      return db.prepare(`SELECT u.id,u.full_name,u.username,u.avatar_media_id,b.created_at FROM blocked_users b
+      return db.prepare(`SELECT u.id,u.full_name,u.username,u.avatar_media_id,u.pulse_verified,b.created_at FROM blocked_users b
         JOIN users u ON u.id=b.blocked_id WHERE b.blocker_id=? ORDER BY b.created_at DESC`).all(userId).map((row) => ({
-        id: row.id, fullName: row.full_name, username: row.username, avatarUrl: mediaUrl(row.avatar_media_id), blockedAt: row.created_at
+        id: row.id, fullName: row.full_name, username: row.username, avatarUrl: mediaUrl(row.avatar_media_id), pulseVerified: Boolean(row.pulse_verified), blockedAt: row.created_at
       }));
     },
     exportUserData(userId) {
       const account = selectUser.get(userId);
       if (!account) return null;
-      const messages = db.prepare(`SELECT id,sender_id,recipient_id,iv,ciphertext,attachment_id,client_message_id,created_at
+      const messages = db.prepare(`SELECT id,sender_id,recipient_id,iv,ciphertext,attachment_id,client_message_id,delivered_at,read_at,created_at
         FROM messages WHERE sender_id=? OR recipient_id=? ORDER BY created_at`).all(userId, userId).map(serializeMessage);
       return {
         profile: getProfile(userId), settings: settingsFor(userId), friends: methods.listFriends(userId, { has: () => false }),
@@ -591,7 +619,7 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
         key, foldSearch(String(value || '').replace(/^@/, '').slice(0, 80))
       ]));
       const activeFilters = Object.entries(normalized).filter(([, value]) => value);
-      const rows = db.prepare(`SELECT id,full_name,username,public_key,avatar_media_id,status,bio,city,birth_date,gender,school,education,work,interests,message_privacy,profile_visibility,created_at
+      const rows = db.prepare(`SELECT id,full_name,username,public_key,avatar_media_id,status,pulse_verified,bio,city,birth_date,gender,school,education,work,interests,message_privacy,profile_visibility,created_at
         FROM users WHERE id<>? AND deactivated_at IS NULL ORDER BY full_name COLLATE NOCASE`).all(exceptId)
         .filter((row) => !isBlocked(exceptId, row.id)
           && (row.profile_visibility === 'public' || (row.profile_visibility === 'friends' && friendshipStatus(exceptId, row.id) === 'accepted')));
@@ -633,7 +661,7 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
       const incomingRows = db.prepare(`SELECT u.* FROM friendships f JOIN users u ON u.id=f.requested_by_id
         WHERE (f.user_a_id=? OR f.user_b_id=?) AND f.status='pending' AND f.requested_by_id<>?
         ORDER BY f.created_at ASC`).all(userId, userId, userId);
-      const userRows = db.prepare(`SELECT id,full_name,username,search_text,public_key,avatar_media_id,status,bio,city,birth_date,gender,school,education,work,interests,message_privacy,profile_visibility,created_at
+      const userRows = db.prepare(`SELECT id,full_name,username,search_text,public_key,avatar_media_id,status,pulse_verified,bio,city,birth_date,gender,school,education,work,interests,message_privacy,profile_visibility,created_at
         FROM users WHERE id<>? AND deactivated_at IS NULL ORDER BY created_at DESC`).all(userId);
       return {
         friends: acceptedRows.filter((row) => !row.deactivated_at && !isBlocked(userId, row.id)).map((row) => userForViewer(row, userId, onlineSet.has(row.id), { allowPrivateIdentity: true })),
@@ -677,20 +705,48 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
         FROM messages WHERE sender_id=? OR recipient_id=? GROUP BY peer_id ORDER BY last_at DESC`).all(userId, userId, userId);
       return peers.map(({ peer_id: peerId }) => {
         const peer = getProfileForViewer(userId, peerId, onlineSet.has(peerId), { allowPrivateIdentity: true });
-        const row = db.prepare(`SELECT id,sender_id,recipient_id,iv,ciphertext,attachment_id,client_message_id,created_at FROM messages
+        const row = db.prepare(`SELECT id,sender_id,recipient_id,iv,ciphertext,attachment_id,client_message_id,delivered_at,read_at,created_at FROM messages
           WHERE (sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?) ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(userId, peerId, peerId, userId);
         return { peer, lastMessage: serializeMessage(row) };
       }).filter((chat) => chat.peer && chat.lastMessage);
     },
     listMessages(userId, peerId, limit = 100) {
-      const rows = db.prepare(`SELECT id,sender_id,recipient_id,iv,ciphertext,attachment_id,client_message_id,created_at FROM messages
+      const rows = db.prepare(`SELECT id,sender_id,recipient_id,iv,ciphertext,attachment_id,client_message_id,delivered_at,read_at,created_at FROM messages
         WHERE (sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?)
         ORDER BY created_at DESC,rowid DESC LIMIT ?`).all(userId, peerId, peerId, userId, limit);
       return rows.reverse().map(serializeMessage);
     },
+    markMessagesDelivered(recipientId, senderId, messageIds = []) {
+      const ids = [...new Set((Array.isArray(messageIds) ? messageIds : []).filter((id) => typeof id === 'string' && id.length > 0 && id.length <= 100))].slice(0, 200);
+      if (!ids.length) return { messageIds: [], deliveredAt: null };
+      return inTransaction(() => {
+        const placeholders = ids.map(() => '?').join(',');
+        const rows = db.prepare(`SELECT id FROM messages WHERE sender_id=? AND recipient_id=? AND delivered_at IS NULL AND id IN (${placeholders})`)
+          .all(senderId, recipientId, ...ids);
+        if (!rows.length) return { messageIds: [], deliveredAt: null };
+        const deliveredAt = Date.now();
+        db.prepare(`UPDATE messages SET delivered_at=? WHERE sender_id=? AND recipient_id=? AND delivered_at IS NULL AND id IN (${placeholders})`)
+          .run(deliveredAt, senderId, recipientId, ...ids);
+        return { messageIds: rows.map((row) => row.id), deliveredAt };
+      });
+    },
+    markMessagesRead(readerId, senderId, messageIds = []) {
+      const ids = [...new Set((Array.isArray(messageIds) ? messageIds : []).filter((id) => typeof id === 'string' && id.length > 0 && id.length <= 100))].slice(0, 200);
+      if (!ids.length) return { messageIds: [], deliveredAt: null, readAt: null };
+      return inTransaction(() => {
+        const placeholders = ids.map(() => '?').join(',');
+        const rows = db.prepare(`SELECT id FROM messages WHERE sender_id=? AND recipient_id=? AND read_at IS NULL AND id IN (${placeholders})`)
+          .all(senderId, readerId, ...ids);
+        if (!rows.length) return { messageIds: [], deliveredAt: null, readAt: null };
+        const readAt = Date.now();
+        db.prepare(`UPDATE messages SET delivered_at=COALESCE(delivered_at,?),read_at=? WHERE sender_id=? AND recipient_id=? AND read_at IS NULL AND id IN (${placeholders})`)
+          .run(readAt, readAt, senderId, readerId, ...ids);
+        return { messageIds: rows.map((row) => row.id), deliveredAt: readAt, readAt };
+      });
+    },
     createMessage({ id, senderId, recipientId, iv, ciphertext, attachmentId, clientMessageId = null }) {
       if (clientMessageId) {
-        const existing = db.prepare(`SELECT id,sender_id,recipient_id,iv,ciphertext,attachment_id,client_message_id,created_at
+        const existing = db.prepare(`SELECT id,sender_id,recipient_id,iv,ciphertext,attachment_id,client_message_id,delivered_at,read_at,created_at
           FROM messages WHERE sender_id=? AND client_message_id=?`).get(senderId, clientMessageId);
         if (existing) {
           if (existing.recipient_id !== recipientId || existing.iv !== iv || existing.ciphertext !== ciphertext
@@ -701,7 +757,7 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
       const createdAt = Date.now();
       db.prepare(`INSERT INTO messages(id,sender_id,recipient_id,iv,ciphertext,attachment_id,client_message_id,created_at)
         VALUES(?,?,?,?,?,?,?,?)`).run(id, senderId, recipientId, iv, ciphertext, attachmentId || null, clientMessageId, createdAt);
-      const message = db.prepare(`SELECT id,sender_id,recipient_id,iv,ciphertext,attachment_id,client_message_id,created_at FROM messages WHERE id=?`).get(id);
+      const message = db.prepare(`SELECT id,sender_id,recipient_id,iv,ciphertext,attachment_id,client_message_id,delivered_at,read_at,created_at FROM messages WHERE id=?`).get(id);
       return { message: serializeMessage(message), created: true };
     },
     addMedia({ id = randomUUID(), ownerId, kind, mime, originalName, isPublic = false, encrypted = false, data }) {
@@ -741,7 +797,7 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
       return methods.getPost(id, authorId);
     },
     getPost(postId, viewerId) {
-      const row = db.prepare(`SELECT p.id,p.content,p.media_id,p.created_at,p.location,p.mood,u.id AS author_id,u.full_name,u.username,u.avatar_media_id,u.status,u.profile_visibility,u.deactivated_at,
+      const row = db.prepare(`SELECT p.id,p.content,p.media_id,p.created_at,p.location,p.mood,u.id AS author_id,u.full_name,u.username,u.avatar_media_id,u.status,u.pulse_verified AS author_pulse_verified,u.profile_visibility,u.deactivated_at,
           (SELECT COUNT(*) FROM post_likes l WHERE l.post_id=p.id) AS like_count,
           EXISTS(SELECT 1 FROM post_likes l WHERE l.post_id=p.id AND l.user_id=?) AS liked
         FROM posts p JOIN users u ON u.id=p.author_id WHERE p.id=?`).get(viewerId, postId);
@@ -753,7 +809,7 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
     },
     listPosts(viewerId, mineOnly = false, feedFilter = 'all') {
       if (mineOnly) {
-        const rows = db.prepare(`SELECT p.id,p.content,p.media_id,p.created_at,p.location,p.mood,u.id AS author_id,u.full_name,u.username,u.avatar_media_id,u.status,u.profile_visibility,u.city,u.interests,u.education,u.deactivated_at,
+        const rows = db.prepare(`SELECT p.id,p.content,p.media_id,p.created_at,p.location,p.mood,u.id AS author_id,u.full_name,u.username,u.avatar_media_id,u.status,u.pulse_verified AS author_pulse_verified,u.profile_visibility,u.city,u.interests,u.education,u.deactivated_at,
             (SELECT COUNT(*) FROM post_likes l WHERE l.post_id=p.id) AS like_count,
             EXISTS(SELECT 1 FROM post_likes l WHERE l.post_id=p.id AND l.user_id=?) AS liked
           FROM posts p JOIN users u ON u.id=p.author_id WHERE p.author_id=? ORDER BY p.created_at DESC LIMIT 100`).all(viewerId, viewerId);
@@ -771,7 +827,7 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
         visibleSql = `p.author_id<>? AND u.profile_visibility='public'`;
         visibleParams = [viewerId];
       }
-      const rows = db.prepare(`SELECT p.id,p.content,p.media_id,p.created_at,p.location,p.mood,u.id AS author_id,u.full_name,u.username,u.avatar_media_id,u.status,u.profile_visibility,u.city,u.interests,u.education,u.deactivated_at,
+      const rows = db.prepare(`SELECT p.id,p.content,p.media_id,p.created_at,p.location,p.mood,u.id AS author_id,u.full_name,u.username,u.avatar_media_id,u.status,u.pulse_verified AS author_pulse_verified,u.profile_visibility,u.city,u.interests,u.education,u.deactivated_at,
           (SELECT COUNT(*) FROM post_likes l WHERE l.post_id=p.id) AS like_count,
           EXISTS(SELECT 1 FROM post_likes l WHERE l.post_id=p.id AND l.user_id=?) AS liked
         FROM posts p JOIN users u ON u.id=p.author_id
@@ -802,10 +858,10 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
       const user = getProfileForViewer(viewerId, targetId, onlineSet.has(targetId));
       if (!user || targetId === viewerId) return null;
       const posts = methods.listPosts(viewerId, false, 'all').filter((post) => post.author.id === targetId);
-      const tracks = db.prepare(`SELECT t.id,t.owner_id,t.title,t.artist,t.media_id,t.created_at,u.full_name AS owner_name,
+      const tracks = db.prepare(`SELECT t.id,t.owner_id,t.title,t.artist,t.media_id,t.created_at,u.full_name AS owner_name,u.pulse_verified AS owner_verified,
         EXISTS(SELECT 1 FROM track_favorites f WHERE f.user_id=? AND f.track_id=t.id) AS favorite
         FROM tracks t JOIN users u ON u.id=t.owner_id WHERE t.owner_id=? AND u.deactivated_at IS NULL ORDER BY t.created_at DESC LIMIT 100`)
-        .all(viewerId, targetId).map((row) => ({ id: row.id, ownerId: row.owner_id, ownerName: row.owner_name, title: row.title, artist: row.artist, mediaUrl: mediaUrl(row.media_id), createdAt: row.created_at, favorite: Boolean(row.favorite) }));
+        .all(viewerId, targetId).map((row) => ({ id: row.id, ownerId: row.owner_id, ownerName: row.owner_name, ownerVerified: Boolean(row.owner_verified), title: row.title, artist: row.artist, mediaUrl: mediaUrl(row.media_id), createdAt: row.created_at, favorite: Boolean(row.favorite) }));
       const clips = methods.listClips(viewerId).filter((clip) => clip.author.id === targetId);
       return { user, posts, tracks, clips };
     },
@@ -858,11 +914,11 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
     addComment(postId, userId, content) {
       const id = randomUUID();
       db.prepare('INSERT INTO comments(id,post_id,user_id,content,created_at) VALUES(?,?,?,?,?)').run(id, postId, userId, content, Date.now());
-      return db.prepare(`SELECT c.id,c.content,c.created_at,u.id AS author_id,u.full_name,u.username,u.avatar_media_id,u.status
+      return db.prepare(`SELECT c.id,c.content,c.created_at,u.id AS author_id,u.full_name,u.username,u.avatar_media_id,u.status,u.pulse_verified AS author_pulse_verified
         FROM comments c JOIN users u ON u.id=c.user_id WHERE c.id=?`).get(id);
     },
     listComments(postId, viewerId = null) {
-      return db.prepare(`SELECT c.id,c.content,c.created_at,u.id AS author_id,u.full_name,u.username,u.avatar_media_id,u.status
+      return db.prepare(`SELECT c.id,c.content,c.created_at,u.id AS author_id,u.full_name,u.username,u.avatar_media_id,u.status,u.pulse_verified AS author_pulse_verified
         FROM comments c JOIN users u ON u.id=c.user_id WHERE c.post_id=? AND u.deactivated_at IS NULL ORDER BY c.created_at ASC LIMIT 100`)
         .all(postId).filter((row) => !viewerId || !isBlocked(viewerId, row.author_id)).map((row) => {
           const comment = commentToJson(row);
@@ -892,11 +948,11 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
       return row ? { id: row.id, ownerId: row.owner_id, title: row.title, artist: row.artist, mediaId: row.media_id } : null;
     },
     listTracks(userId) {
-      return db.prepare(`SELECT t.id,t.owner_id,t.title,t.artist,t.media_id,t.created_at,u.full_name AS owner_name,
+      return db.prepare(`SELECT t.id,t.owner_id,t.title,t.artist,t.media_id,t.created_at,u.full_name AS owner_name,u.pulse_verified AS owner_verified,
         EXISTS(SELECT 1 FROM track_favorites f WHERE f.user_id=? AND f.track_id=t.id) AS favorite
         FROM tracks t JOIN users u ON u.id=t.owner_id WHERE u.deactivated_at IS NULL ORDER BY t.created_at DESC LIMIT 200`).all(userId)
         .filter((row) => canViewUserContent(userId, row.owner_id)).slice(0, 100).map((row) => ({
-          id: row.id, ownerId: row.owner_id, ownerName: row.owner_name, title: row.title, artist: row.artist,
+          id: row.id, ownerId: row.owner_id, ownerName: row.owner_name, ownerVerified: Boolean(row.owner_verified), title: row.title, artist: row.artist,
           mediaUrl: mediaUrl(row.media_id), createdAt: row.created_at, favorite: Boolean(row.favorite)
         }));
     },
@@ -914,7 +970,7 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
       return id;
     },
     listClips(viewerId) {
-      return db.prepare(`SELECT c.id,c.caption,c.media_id,c.created_at,u.id AS owner_id,u.full_name,u.username,u.avatar_media_id,u.status,
+      return db.prepare(`SELECT c.id,c.caption,c.media_id,c.created_at,u.id AS owner_id,u.full_name,u.username,u.avatar_media_id,u.status,u.pulse_verified AS author_pulse_verified,
         (SELECT COUNT(*) FROM clip_likes l WHERE l.clip_id=c.id) AS like_count,
         EXISTS(SELECT 1 FROM clip_likes l WHERE l.clip_id=c.id AND l.user_id=?) AS liked
         FROM clips c JOIN users u ON u.id=c.owner_id WHERE u.deactivated_at IS NULL ORDER BY c.created_at DESC LIMIT 200`).all(viewerId)
@@ -923,7 +979,7 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
           return {
             id: row.id, caption: row.caption, mediaUrl: mediaUrl(row.media_id), createdAt: row.created_at,
             likes: row.like_count, liked: Boolean(row.liked), comments: methods.listClipComments(row.id, viewerId),
-            author: { id: row.owner_id, fullName: row.full_name, username: row.username, avatarUrl: mediaUrl(row.avatar_media_id), status: author?.status || '' }
+            author: { id: row.owner_id, fullName: row.full_name, username: row.username, avatarUrl: mediaUrl(row.avatar_media_id), status: author?.status || '', pulseVerified: Boolean(row.author_pulse_verified) }
           };
         });
     },
@@ -941,11 +997,11 @@ function createStore(filename = path.join(__dirname, '..', 'data', 'pulse.sqlite
     addClipComment(clipId, userId, content) {
       const id = randomUUID();
       db.prepare('INSERT INTO clip_comments(id,clip_id,user_id,content,created_at) VALUES(?,?,?,?,?)').run(id, clipId, userId, content, Date.now());
-      return db.prepare(`SELECT c.id,c.content,c.created_at,u.id AS author_id,u.full_name,u.username,u.avatar_media_id,u.status
+      return db.prepare(`SELECT c.id,c.content,c.created_at,u.id AS author_id,u.full_name,u.username,u.avatar_media_id,u.status,u.pulse_verified AS author_pulse_verified
         FROM clip_comments c JOIN users u ON u.id=c.user_id WHERE c.id=?`).get(id);
     },
     listClipComments(clipId, viewerId = null) {
-      return db.prepare(`SELECT c.id,c.content,c.created_at,u.id AS author_id,u.full_name,u.username,u.avatar_media_id,u.status
+      return db.prepare(`SELECT c.id,c.content,c.created_at,u.id AS author_id,u.full_name,u.username,u.avatar_media_id,u.status,u.pulse_verified AS author_pulse_verified
         FROM clip_comments c JOIN users u ON u.id=c.user_id WHERE c.clip_id=? AND u.deactivated_at IS NULL ORDER BY c.created_at ASC LIMIT 100`)
         .all(clipId).filter((row) => !viewerId || !isBlocked(viewerId, row.author_id)).map((row) => {
           const comment = commentToJson(row);
@@ -963,7 +1019,8 @@ function serializeMessage(row) {
   return {
     id: row.id, senderId: row.sender_id, recipientId: row.recipient_id,
     iv: row.iv, ciphertext: row.ciphertext, attachmentId: row.attachment_id || null,
-    clientMessageId: row.client_message_id || null, createdAt: row.created_at
+    clientMessageId: row.client_message_id || null, deliveredAt: row.delivered_at || null,
+    readAt: row.read_at || null, createdAt: row.created_at
   };
 }
 function postToJson(row, viewerId) {
@@ -971,14 +1028,14 @@ function postToJson(row, viewerId) {
   const comments = [];
   return {
     id: row.id, content: row.content, mediaUrl, createdAt: row.created_at, likes: row.like_count,
-    liked: Boolean(row.liked), author: { id: row.author_id, fullName: row.full_name, username: row.username, avatarUrl: row.avatar_media_id ? `/api/media/${encodeURIComponent(row.avatar_media_id)}` : null, status: row.status || '' },
+    liked: Boolean(row.liked), author: { id: row.author_id, fullName: row.full_name, username: row.username, avatarUrl: row.avatar_media_id ? `/api/media/${encodeURIComponent(row.avatar_media_id)}` : null, status: row.status || '', pulseVerified: Boolean(row.author_pulse_verified) },
     comments
   };
 }
 function commentToJson(row) {
   return {
     id: row.id, content: row.content, createdAt: row.created_at,
-    author: { id: row.author_id, fullName: row.full_name, username: row.username, avatarUrl: row.avatar_media_id ? `/api/media/${encodeURIComponent(row.avatar_media_id)}` : null, status: row.status || '' }
+    author: { id: row.author_id, fullName: row.full_name, username: row.username, avatarUrl: row.avatar_media_id ? `/api/media/${encodeURIComponent(row.avatar_media_id)}` : null, status: row.status || '', pulseVerified: Boolean(row.author_pulse_verified) }
   };
 }
 

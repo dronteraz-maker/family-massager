@@ -54,18 +54,18 @@ const FRIEND_FILTERS = [
   ['work', 'Работа', 'Компания или должность']
 ];
 const MUSIC_FILTERS = [['mine', 'Моя музыка'], ['friends', 'Музыка друзей'], ['others', 'Другие пользователи']];
-const CLIP_FILTERS = [['mine', 'Мои клипы'], ['friends', 'Клипы друзей'], ['others', 'Другие пользователи']];
+const CLIP_FILTERS = [['mine', 'Мои ритмы'], ['friends', 'Ритмы друзей'], ['others', 'Другие пользователи']];
 
 const SEARCH_CATEGORIES = [
   { key: 'people', label: 'Люди', page: 'friends', icon: 'users' },
   { key: 'posts', label: 'Публикации', page: 'feed', icon: 'pulse' },
   { key: 'music', label: 'Музыка', page: 'music', icon: 'music' },
-  { key: 'clips', label: 'Клипы', page: 'clips', icon: 'video' }
+  { key: 'clips', label: 'Ритмы', page: 'clips', icon: 'video' }
 ];
 
 const state = {
   user: null, privateKey: null, keyBackup: null, hasAccounts: true, authMode: 'login', unlockMode: false,
-  pages: {}, activePage: 'chats', currentPeer: null, chatList: [], chatSearch: '', users: [], usersQuery: '', globalSearchTimer: null, peopleSearchTimer: null,
+  pages: {}, activePage: 'chats', currentPeer: null, chatList: [], chatSearch: '', failedChatMessages: new Map(), users: [], usersQuery: '', globalSearchTimer: null, peopleSearchTimer: null,
   friends: [], friendsLoaded: false, friendDataPromise: null, incomingRequests: [], friendsFinderOpen: false, peopleLoadToken: 0, friendPollTimer: null, incomingLoadToken: 0,
   referenceData: { cities: [], institutions: [] }, referenceDataPromise: null,
   posts: [], profilePosts: [], viewedProfile: null, viewingProfileId: null,
@@ -126,6 +126,24 @@ function avatar(user, size = '') {
   else image.append(el('span', 'avatar-initials', initials(user)));
   return image;
 }
+function verifiedNameBadge() {
+  const badge = el('span', 'pulse-verified-badge');
+  badge.title = 'Значок первых 100 пользователей Пульса';
+  badge.setAttribute('role', 'img'); badge.setAttribute('aria-label', 'Значок первых 100 пользователей Пульса');
+  badge.append(svgIcon('pulse', 13));
+  return badge;
+}
+function appendFullName(parent, user) {
+  const fullName = typeof user === 'string' ? user : String(user?.fullName || user?.ownerName || user?.username || '');
+  const pulseVerified = typeof user === 'object' && Boolean(user?.pulseVerified ?? user?.ownerVerified);
+  parent.append(document.createTextNode(fullName));
+  if (pulseVerified) parent.append(verifiedNameBadge());
+  return parent;
+}
+function fullNameElement(tag, className, user) {
+  const element = el(tag, className);
+  return appendFullName(element, user);
+}
 function safeMedia(src) { return mediaUrl(src); }
 function shortTime(value) {
   const date = new Date(value);
@@ -133,6 +151,24 @@ function shortTime(value) {
   const today = new Date();
   if (date.toDateString() === today.toDateString()) return date.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
   return date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' });
+}
+function messageDeliveryState(message) {
+  if (message?.failed) return 'failed';
+  if (message?.readAt) return 'read';
+  if (message?.deliveredAt) return 'delivered';
+  return '';
+}
+function messageStatusIndicator(status) {
+  if (!status) return null;
+  const labels = { failed: 'Не отправлено', delivered: 'Доставлено, не прочитано', read: 'Прочитано' };
+  const indicator = el('span', `message-state message-state--${status}`);
+  indicator.title = labels[status] || '';
+  indicator.setAttribute('role', 'img'); indicator.setAttribute('aria-label', labels[status] || 'Статус сообщения');
+  indicator.append(status === 'failed' ? document.createTextNode('—') : svgIcon('pulse', 15));
+  return indicator;
+}
+function messagePreview(payload) {
+  return payload?.type === 'image' ? 'Фото' : payload?.type === 'audio' ? 'Голосовое сообщение' : payload?.text || 'Вложение';
 }
 function toast(message) {
   const layer = document.querySelector('.toast-layer');
@@ -163,11 +199,20 @@ function playNotificationSound() {
 function notifyUser(preference, title, body) {
   const preferences = state.settings?.preferences || {};
   if (preferences[preference] === false) return;
+  const userBody = body && typeof body === 'object' && body.user ? body : null;
+  const bodyText = userBody ? `${userBody.prefix || ''}${userBody.user.fullName || userBody.user.username || ''}` : String(body || '');
   if (preferences.sounds !== false) playNotificationSound();
   if (preferences.browserNotifications !== false && typeof window.Notification === 'function' && window.Notification.permission === 'granted') {
-    try { new window.Notification(title, { body, icon: '/assets/favicon.png', tag: `pulse-${preference}` }); } catch { /* Browser notifications are best-effort. */ }
+    try { new window.Notification(title, { body: bodyText, icon: '/assets/favicon.png', tag: `pulse-${preference}` }); } catch { /* Browser notifications are best-effort. */ }
   }
-  if (!document.hidden) toast(`${title}: ${body}`);
+  if (!document.hidden && userBody) {
+    const layer = document.querySelector('.toast-layer');
+    if (layer) {
+      const item = el('div', 'toast'); item.append(svgIcon('check', 16));
+      const text = el('span'); append(text, `${title}: ${userBody.prefix || ''}`); appendFullName(text, userBody.user); item.append(text); layer.replaceChildren(item);
+      clearTimeout(state.toastTimer); state.toastTimer = setTimeout(() => layer.replaceChildren(), 3300);
+    }
+  } else if (!document.hidden) toast(`${title}: ${bodyText}`);
 }
 function makePage(title, subtitle) {
   const page = el('section', 'page-area'); page.dataset.page = title.toLocaleLowerCase('ru-RU');
@@ -410,7 +455,7 @@ function showAuth({ mode = 'login', hasAccounts = true, unlock = false, prefillL
   state.authMode = mode; state.hasAccounts = hasAccounts; state.unlockMode = unlock; state.authError = error; state.prefillLogin = prefillLogin;
   document.title = 'ПУЛЬС — ближе к людям'; document.body.classList.remove('pulse-fixed-layout');
   root.replaceChildren();
-  const shell = el('main', 'auth-shell'); shell.append(el('div', 'auth-backdrop'), createPulseEcgLayer());
+  const shell = el('main', 'auth-shell'); shell.append(el('div', 'auth-backdrop'), createPulseEcgLayer('auth'));
   const card = el('section', 'auth-card');
   append(card, authLogo());
   const title = el('h1', 'auth-title', unlock ? 'Разблокировать профиль' : (mode === 'register' ? 'Создайте свой Пульс' : 'С возвращением'));
@@ -549,10 +594,10 @@ async function submitAuth(form) {
 
 /* Application shell and state-driven navigation */
 const pages = ['feed', 'chats', 'friends', 'music', 'clips', 'profile'];
-const labels = { feed: 'Лента', chats: 'Чаты', friends: 'Друзья', music: 'Музыка', clips: 'Клипы', profile: 'Профиль' };
-function createPulseEcgLayer() {
-  const layer = el('div', 'pulse-ecg-layer'); layer.setAttribute('aria-hidden', 'true');
-  const pathData = 'M0 52 H60 L76 52 L89 45 L101 61 L117 15 L132 84 L150 52 H360';
+const labels = { feed: 'Лента', chats: 'Чаты', friends: 'Друзья', music: 'Музыка', clips: 'Ритмы', profile: 'Профиль' };
+function createPulseEcgLayer(context = 'app') {
+  const layer = el('div', `pulse-ecg-layer pulse-ecg-layer--${context}`); layer.setAttribute('aria-hidden', 'true');
+  const pathData = 'M18 52 H58 L75 52 L89 45 L102 61 L119 15 L135 84 L153 52 H342';
   for (const side of ['left', 'right']) {
     const svg = document.createElementNS(SVG_NS, 'svg'); svg.setAttribute('class', `pulse-ecg-trace pulse-ecg-${side}`);
     svg.setAttribute('viewBox', '0 0 360 100'); svg.setAttribute('preserveAspectRatio', 'none');
@@ -565,7 +610,7 @@ function createPulseEcgLayer() {
 }
 function showDeactivatedAccount() {
   document.title = 'Аккаунт деактивирован — ПУЛЬС'; document.body.classList.remove('pulse-fixed-layout');
-  root.replaceChildren(); const shell = el('main', 'auth-shell'); shell.append(el('div', 'auth-backdrop'), createPulseEcgLayer()); const card = el('section', 'auth-card deactivated-card');
+  root.replaceChildren(); const shell = el('main', 'auth-shell'); shell.append(el('div', 'auth-backdrop'), createPulseEcgLayer('auth')); const card = el('section', 'auth-card deactivated-card');
   append(card, authLogo(), el('h1', 'auth-title', 'Аккаунт деактивирован'), el('p', 'auth-subtitle', 'Профиль скрыт от других людей. Вы можете восстановить его или выйти из аккаунта.'));
   const actions = el('div', 'deactivated-actions'); actions.append(actionButton('Восстановить аккаунт', 'reactivate-account', 'check', 'primary-button'), actionButton('Выйти', 'logout', 'logout', 'secondary-button'));
   card.append(actions); shell.append(card); root.append(shell);
@@ -622,7 +667,7 @@ function buildHeader() {
   const notifications = iconButton('notifications', 'bell', 'Уведомления'); notifications.classList.add('notification-button'); notifications.setAttribute('aria-haspopup', 'dialog');
   const notificationCount = el('span', 'notification-count'); notificationCount.dataset.role = 'notifications-count'; notificationCount.hidden = true; notifications.append(notificationCount);
   const profile = el('button', 'profile-trigger'); profile.type = 'button'; profile.dataset.action = 'navigate'; profile.dataset.page = 'profile';
-  append(profile, avatar(state.user, 'small'), (() => { const copy = el('span', 'profile-trigger-copy'); append(copy, el('strong', '', state.user.fullName), `@${state.user.username}`); return copy; })());
+  append(profile, avatar(state.user, 'small'), (() => { const copy = el('span', 'profile-trigger-copy'); append(copy, fullNameElement('strong', '', state.user), `@${state.user.username}`); return copy; })());
   append(actions, searchLabel, notifications, profile); append(header, brand, actions);
   const nav = el('nav', 'primary-nav'); nav.setAttribute('aria-label', 'Разделы Пульса');
   for (const page of pages.filter((key) => key !== 'profile')) {
@@ -635,7 +680,7 @@ function updateHeaderUser() {
   const header = document.querySelector('.topbar'); if (!header) return;
   const profile = header.querySelector('.profile-trigger'); if (!profile) return;
   profile.replaceChildren(avatar(state.user, 'small'));
-  const copy = el('span', 'profile-trigger-copy'); append(copy, el('strong', '', state.user.fullName), `@${state.user.username}`); profile.append(copy);
+  const copy = el('span', 'profile-trigger-copy'); append(copy, fullNameElement('strong', '', state.user), `@${state.user.username}`); profile.append(copy);
 }
 function buildPage(name) {
   const title = labels[name];
@@ -717,19 +762,23 @@ function renderGlobalSearchLoading(query) {
   wrapper.classList.add('search-open'); dropdown.hidden = false;
   wrapper.querySelector('[data-role="global-search"]')?.setAttribute('aria-expanded', 'true');
   const heading = el('div', 'global-search-dropdown-heading'); append(heading, el('strong', '', 'Поиск по Пульсу'), el('span', '', `«${query}»`));
-  dropdown.replaceChildren(heading, el('p', 'global-search-loading', 'Ищем людей, публикации, музыку и клипы…'));
+  dropdown.replaceChildren(heading, el('p', 'global-search-loading', 'Ищем людей, публикации, музыку и ритмы…'));
 }
 function createGlobalSearchResult(kind, item) {
   const button = el('button', 'global-search-result'); button.type = 'button'; button.dataset.action = kind === 'people' ? 'open-user-profile' : 'open-global-search-result'; button.dataset.kind = kind; button.dataset.id = item.id;
   const copy = el('span', 'global-search-result-copy');
   if (kind === 'people') {
-    button.append(avatar(item, 'small')); append(copy, el('strong', '', item.fullName), el('small', '', `@${item.username}`));
+    button.append(avatar(item, 'small')); append(copy, fullNameElement('strong', '', item), el('small', '', `@${item.username}`));
   } else if (kind === 'posts') {
-    button.append(svgIcon('pulse', 19)); append(copy, el('strong', '', item.author.fullName), el('small', '', item.content || 'Публикация без текста'));
+    button.append(svgIcon('pulse', 19)); append(copy, fullNameElement('strong', '', item.author), el('small', '', item.content || 'Публикация без текста'));
   } else if (kind === 'music') {
-    button.append(svgIcon('music', 19)); append(copy, el('strong', '', item.title), el('small', '', `${item.artist || item.ownerName} · ${item.ownerName}`));
+    button.append(svgIcon('music', 19));
+    const byline = el('small');
+    if (item.artist && item.artist !== item.ownerName) byline.append(document.createTextNode(`${item.artist} · `));
+    appendFullName(byline, { fullName: item.ownerName, ownerVerified: item.ownerVerified });
+    append(copy, el('strong', '', item.title), byline);
   } else {
-    button.append(svgIcon('video', 19)); append(copy, el('strong', '', item.caption || 'Клип'), el('small', '', item.author.fullName));
+    button.append(svgIcon('video', 19)); append(copy, el('strong', '', item.caption || 'Ритм'), fullNameElement('small', '', item.author));
   }
   button.append(copy); return button;
 }
@@ -855,7 +904,7 @@ function renderPostList(container, posts) {
 function renderPostCard(post) {
   const card = el('article', 'glass-card post-card'); card.dataset.postId = post.id;
   const head = el('div', 'post-card-head'); append(head, avatar(post.author, 'small'));
-  const author = el('div', 'post-author'); append(author, el('strong', '', post.author.fullName), el('span', '', `@${post.author.username} · ${shortTime(post.createdAt)}`));
+  const author = el('div', 'post-author'); append(author, fullNameElement('strong', '', post.author), el('span', '', `@${post.author.username} · ${shortTime(post.createdAt)}`));
   const more = iconButton('post-more', 'more', 'Действия с записью'); more.dataset.id = post.id;
   more.setAttribute('aria-haspopup', 'menu');
   more.setAttribute('aria-expanded', String(state.openPostMenuId === post.id));
@@ -939,7 +988,7 @@ function renderComments(post) {
   const box = el('div', 'comment-list');
   for (const comment of post.comments || []) {
     const row = el('div', 'comment-row'); append(row, avatar(comment.author, 'small'), el('span', '', null));
-    const text = row.lastElementChild; text.append(el('strong', '', comment.author.fullName), document.createTextNode(comment.content)); box.append(row);
+    const text = row.lastElementChild; text.append(fullNameElement('strong', '', comment.author), document.createTextNode(comment.content)); box.append(row);
   }
   const form = el('form', 'comment-form'); form.dataset.form = 'post-comment'; form.dataset.id = post.id;
   const input = el('input'); input.name = 'content'; input.placeholder = 'Напишите комментарий…'; input.maxLength = 500; input.required = true;
@@ -1051,7 +1100,7 @@ function openShareModal(post) {
   if (!state.chatList.length) list.append(emptyState('message', 'Диалогов пока нет', 'Найдите человека и начните переписку, чтобы делиться записями.', 'Найти людей', 'navigate-friends'));
   for (const chat of state.chatList) {
     const button = el('button', 'modal-contact'); button.type = 'button'; button.dataset.action = 'share-to-peer'; button.dataset.id = chat.peer.id;
-    append(button, avatar(chat.peer, 'small'), el('span', '', chat.peer.fullName), svgIcon('chevron', 15)); list.append(button);
+    append(button, avatar(chat.peer, 'small'), fullNameElement('span', '', chat.peer), svgIcon('chevron', 15)); list.append(button);
   }
   body.append(list); state.modal = { type: 'share-post', post };
 }
@@ -1179,7 +1228,7 @@ async function refreshChats() {
     let preview = 'Зашифрованное сообщение';
     try {
       const payload = await decryptPayload(state.privateKey, chat.peer.publicKey, state.user.id, chat.peer.id, chat.lastMessage.iv, chat.lastMessage.ciphertext);
-      preview = payload.type === 'image' ? 'Фото' : payload.type === 'audio' ? 'Голосовое сообщение' : payload.text || 'Вложение';
+      preview = messagePreview(payload);
     } catch { /* A corrupt message never exposes server data as plaintext. */ }
     return { ...chat, preview };
   }));
@@ -1188,10 +1237,29 @@ async function refreshChats() {
 }
 function renderChatList() {
   const container = state.pageParts.chats?.chatList; if (!container) return;
+  const chats = state.chatList.map((chat) => ({ ...chat, displayPreview: chat.preview, displayCreatedAt: chat.lastMessage.createdAt }));
+  for (const [peerId, failure] of state.failedChatMessages) {
+    const index = chats.findIndex((chat) => chat.peer.id === peerId);
+    if (index >= 0) {
+      const chat = chats[index];
+      if (chat.lastMessage.clientMessageId === failure.clientMessageId || chat.lastMessage.createdAt > failure.createdAt) {
+        state.failedChatMessages.delete(peerId);
+        continue;
+      }
+      chat.displayPreview = failure.preview; chat.displayCreatedAt = failure.createdAt; chat.displayStatus = 'failed';
+    } else {
+      chats.push({
+        peer: failure.peer, preview: failure.preview, displayPreview: failure.preview,
+        displayCreatedAt: failure.createdAt, displayStatus: 'failed', localFailure: true,
+        lastMessage: { senderId: state.user?.id, createdAt: failure.createdAt, failed: true }
+      });
+    }
+  }
   const q = state.chatSearch.trim().toLocaleLowerCase('ru-RU');
-  const visible = state.chatList.filter((chat) => `${chat.peer.fullName} @${chat.peer.username} ${chat.preview}`.toLocaleLowerCase('ru-RU').includes(q));
+  const visible = chats.filter((chat) => `${chat.peer.fullName} @${chat.peer.username} ${chat.displayPreview}`.toLocaleLowerCase('ru-RU').includes(q));
   if (!visible.length) {
-    container.replaceChildren(emptyState('message', state.chatList.length ? 'Диалог не найден' : 'Активных диалогов пока нет', state.chatList.length ? 'Попробуйте изменить поиск.' : 'Найдите человека в Пульсе и напишите ему первым.', 'Найти людей', 'navigate-friends'));
+    const hasChats = chats.length > 0;
+    container.replaceChildren(emptyState('message', hasChats ? 'Диалог не найден' : 'Активных диалогов пока нет', hasChats ? 'Попробуйте изменить поиск.' : 'Найдите человека в Пульсе и напишите ему первым.', 'Найти людей', 'navigate-friends'));
     return;
   }
   const fragment = document.createDocumentFragment();
@@ -1199,16 +1267,22 @@ function renderChatList() {
     const row = el('div', `chat-list-row ${state.currentPeer?.id === chat.peer.id ? 'active' : ''}`);
     const open = el('button', 'chat-list-open'); open.type = 'button'; open.dataset.action = 'open-peer'; open.dataset.id = chat.peer.id; open.setAttribute('aria-label', `Открыть диалог с ${chat.peer.fullName}`);
     const copy = el('span', 'chat-list-copy');
-    append(copy, el('strong', '', chat.peer.fullName), el('small', '', `@${chat.peer.username}`), el('span', 'chat-row-preview', chat.preview)); open.append(copy);
+    append(copy, fullNameElement('strong', '', chat.peer), el('span', 'chat-row-preview', chat.displayPreview)); open.append(copy);
     const profile = el('button', 'chat-peer-profile'); profile.type = 'button'; profile.dataset.action = 'open-user-profile'; profile.dataset.id = chat.peer.id; profile.setAttribute('aria-label', `Открыть профиль ${chat.peer.fullName}`);
     profile.append(avatar(chat.peer, ''));
-    const time = el('time', 'chat-row-time', shortTime(chat.lastMessage.createdAt)); time.dateTime = new Date(chat.lastMessage.createdAt).toISOString();
-    append(row, profile, open, time); fragment.append(row);
+    const meta = el('span', 'chat-row-meta');
+    const time = el('time', 'chat-row-time', shortTime(chat.displayCreatedAt));
+    const timestamp = Number(chat.displayCreatedAt);
+    if (Number.isFinite(timestamp)) time.dateTime = new Date(timestamp).toISOString();
+    meta.append(time);
+    const status = chat.displayStatus || (chat.lastMessage.senderId === state.user?.id ? messageDeliveryState(chat.lastMessage) : '');
+    if (status) meta.append(messageStatusIndicator(status));
+    append(row, profile, open, meta); fragment.append(row);
   }
   container.replaceChildren(fragment);
 }
 async function openConversation(peerId) {
-  let peer = state.chatList.find((chat) => chat.peer.id === peerId)?.peer || state.users.find((user) => user.id === peerId);
+  let peer = state.chatList.find((chat) => chat.peer.id === peerId)?.peer || state.failedChatMessages.get(peerId)?.peer || state.users.find((user) => user.id === peerId);
   if (!peer) peer = (await api(`/api/users/${encodeURIComponent(peerId)}`)).user;
   const token = ++state.chatLoadToken;
   releaseMessageUrls();
@@ -1235,6 +1309,7 @@ async function openConversation(peerId) {
     state.activeMessages.sort((a, b) => a.createdAt - b.createdAt);
     buildConversation(data.peer, false);
     renderMessageList();
+    void acknowledgeVisibleConversation();
   } catch (error) { if (token === state.chatLoadToken) toast(error.message); }
 }
 function encryptionNote() {
@@ -1246,7 +1321,7 @@ function buildConversation(peer, showLoading = false) {
   const header = el('header', 'conversation-head');
   const back = iconButton('back-chat', 'arrowLeft', 'К диалогам', 'icon-only back-chat');
   const identity = el('button', 'conversation-name conversation-profile'); identity.type = 'button'; identity.dataset.action = 'open-user-profile'; identity.dataset.id = peer.id; identity.setAttribute('aria-label', `Открыть профиль ${peer.fullName}`);
-  const identityCopy = el('span', 'conversation-profile-copy'); append(identityCopy, el('strong', '', peer.fullName), el('span', '', peer.online ? 'в сети' : `@${peer.username}`));
+  const identityCopy = el('span', 'conversation-profile-copy'); append(identityCopy, fullNameElement('strong', '', peer), el('span', '', peer.online ? 'в сети' : `@${peer.username}`));
   append(identity, avatar(peer), identityCopy);
   const lock = el('span', 'encryption-chip'); lock.append(svgIcon('lock', 12), document.createTextNode('E2EE'));
   append(header, back, identity, lock);
@@ -1302,7 +1377,9 @@ function renderMessageList() {
   const fragment = document.createDocumentFragment(); fragment.append(encryptionNote());
   if (!state.activeMessages.length) fragment.append(emptyState('message', 'Начните разговор', 'Сообщения шифруются на устройстве отправителя. Сервер хранит только IV и шифротекст.', '', ''));
   else for (const message of state.activeMessages) fragment.append(renderMessage(message));
-  if (state.typingPeerId === state.currentPeer?.id) fragment.append(el('div', 'muted small', `${state.currentPeer.fullName} печатает…`));
+  if (state.typingPeerId === state.currentPeer?.id) {
+    const typing = el('div', 'muted small'); appendFullName(typing, state.currentPeer); typing.append(document.createTextNode(' печатает…')); fragment.append(typing);
+  }
   list.replaceChildren(fragment); list.scrollTop = list.scrollHeight;
 }
 function renderMessage(message) {
@@ -1322,7 +1399,49 @@ function renderMessage(message) {
       const audio = el('audio', 'message-audio'); audio.controls = true; audio.preload = 'metadata'; audio.src = message.mediaSrc; wrap.append(audio);
     } else wrap.append(el('div', 'message-bubble', payload.text || 'Вложение'));
   }
-  const meta = el('div', 'message-meta'); meta.append(el('time', '', shortTime(message.createdAt))); wrap.append(meta); row.append(wrap); return row;
+  const meta = el('div', 'message-meta'); meta.append(el('time', '', shortTime(message.createdAt)));
+  if (outgoing) {
+    const status = messageDeliveryState(message);
+    if (status) meta.append(messageStatusIndicator(status));
+  }
+  wrap.append(meta); row.append(wrap); return row;
+}
+function applyMessageReceipt(peerId, receipt, mode) {
+  const messageIds = new Set(receipt?.messageIds || []);
+  if (!messageIds.size) return;
+  const deliveredAt = receipt.deliveredAt || receipt.readAt || null;
+  const readAt = receipt.readAt || (mode === 'read' ? deliveredAt : null);
+  for (const message of state.activeMessages) {
+    if (!messageIds.has(message.id)) continue;
+    message.deliveredAt ||= deliveredAt;
+    if (readAt) message.readAt ||= readAt;
+  }
+  const chat = state.chatList.find((item) => item.peer.id === peerId);
+  if (chat && messageIds.has(chat.lastMessage.id)) {
+    chat.lastMessage.deliveredAt ||= deliveredAt;
+    if (readAt) chat.lastMessage.readAt ||= readAt;
+  }
+  renderChatList();
+  if (state.activePage === 'chats' && state.currentPeer?.id === peerId) renderMessageList();
+}
+async function sendMessageReceipt(peerId, messageIds, mode) {
+  const ids = [...new Set((messageIds || []).filter((id) => typeof id === 'string' && id))].slice(0, 200);
+  if (!ids.length) return null;
+  const receipt = await api(`/api/messages/${encodeURIComponent(peerId)}/${mode}`, { method: 'POST', body: { messageIds: ids } });
+  applyMessageReceipt(peerId, receipt, mode);
+  return receipt;
+}
+async function acknowledgeVisibleConversation() {
+  if (document.hidden || state.activePage !== 'chats' || !state.currentPeer) return;
+  const peerId = state.currentPeer.id;
+  const unreadIds = state.activeMessages
+    .filter((message) => message.recipientId === state.user?.id && !message.readAt && !message.decryptFailed)
+    .map((message) => message.id);
+  if (unreadIds.length) await sendMessageReceipt(peerId, unreadIds, 'read').catch((error) => console.warn('Не удалось подтвердить прочтение:', error));
+  const undeliveredIds = state.activeMessages
+    .filter((message) => message.recipientId === state.user?.id && !message.deliveredAt)
+    .map((message) => message.id);
+  if (undeliveredIds.length) await sendMessageReceipt(peerId, undeliveredIds, 'delivered').catch((error) => console.warn('Не удалось подтвердить доставку:', error));
 }
 async function sendChatMessage(text, file = null, fileKind = 'image') {
   const peer = state.currentPeer;
@@ -1333,9 +1452,10 @@ async function sendChatMessage(text, file = null, fileKind = 'image') {
   const form = state.pageParts.chats?.chatMain.querySelector('.message-composer');
   const messageInput = form?.querySelector('[name="text"]'); const initialInputValue = messageInput?.value;
   const sendButton = form?.querySelector('[type="submit"]'); if (sendButton) sendButton.disabled = true;
+  const clientMessageId = crypto.randomUUID();
   let attachment = null; let attachmentId = null; let localUrl = ''; let draftId = null;
+  let payload = file ? { type: fileKind, text: content } : { type: 'text', text: content };
   try {
-    let payload;
     if (file) {
       await validateFile(file, fileKind);
       draftId = crypto.randomUUID(); await saveDraftBlob(draftId, file);
@@ -1349,8 +1469,8 @@ async function sendChatMessage(text, file = null, fileKind = 'image') {
       payload = { type: fileKind, text: content, attachment };
     } else payload = { type: 'text', text: content };
     const envelope = await encryptPayload(state.privateKey, peer.publicKey, state.user.id, peer.id, payload);
-    const clientMessageId = crypto.randomUUID();
     const result = await api('/api/messages', { method: 'POST', body: { recipientId: peer.id, ...envelope, attachmentId, clientMessageId } });
+    state.failedChatMessages.delete(peer.id);
     if (state.currentPeer?.id === peer.id && state.chatLoadToken === conversationToken) {
       const item = makeMessageItem(result.message, payload, localUrl);
       if (!state.activeMessages.some((existing) => existing.id === item.id)) state.activeMessages.push(item);
@@ -1365,6 +1485,9 @@ async function sendChatMessage(text, file = null, fileKind = 'image') {
   } catch (error) {
     if (draftId) await removeDraftBlob(draftId).catch(() => {});
     if (localUrl) { URL.revokeObjectURL(localUrl); state.objectUrls.delete(localUrl); }
+    state.failedChatMessages.set(peer.id, { peer, clientMessageId, preview: messagePreview(payload), createdAt: Date.now() });
+    renderChatList();
+    void refreshChats().catch(() => {});
     if (error.code === 'MESSAGING_RESTRICTED' && state.currentPeer?.id === peer.id) {
       peer.canMessage = false; state.currentPeer.canMessage = false; buildConversation(peer, false);
     }
@@ -1389,9 +1512,14 @@ async function receiveSocketMessage(row) {
       }
     } finally { state.pendingMessageIds.delete(row.id); }
   }
+  if (row.recipientId === state.user.id) {
+    const activeItem = state.activeMessages.find((item) => item.id === row.id);
+    const canReadNow = isCurrentConversation && !document.hidden && activeItem && !activeItem.decryptFailed;
+    await sendMessageReceipt(peerId, [row.id], canReadNow ? 'read' : 'delivered').catch((error) => console.warn('Не удалось подтвердить сообщение:', error));
+  }
   if (row.senderId !== state.user.id && !(isCurrentConversation && !document.hidden)) {
     const sender = state.currentPeer?.id === row.senderId ? state.currentPeer : state.chatList.find((chat) => chat.peer.id === row.senderId)?.peer;
-    notifyUser('notifyMessages', 'Новое сообщение', `От ${sender?.fullName || 'собеседника'}`);
+    notifyUser('notifyMessages', 'Новое сообщение', sender ? { prefix: 'От ', user: sender } : 'От собеседника');
   }
   await refreshChats().catch(() => {});
 }
@@ -1478,7 +1606,7 @@ function friendCard(user, section = 'directory') {
   const card = el('article', `glass-card friend-card ${section === 'directory' ? 'friend-card-compact' : ''}${incoming ? ' friend-card-request' : ''}`);
   card.dataset.action = 'open-user-profile'; card.dataset.id = user.id; card.tabIndex = 0; card.setAttribute('aria-label', `Открыть профиль ${user.fullName}`);
   const head = el('div', 'friend-card-head'); const info = el('div', 'friend-card-info');
-  append(info, el('strong', '', user.fullName), el('span', '', `@${user.username}`)); append(head, avatar(user, 'small'), info);
+  append(info, fullNameElement('strong', '', user), el('span', '', `@${user.username}`)); append(head, avatar(user, 'small'), info);
   const status = el('div', `friend-card-status ${user.online ? 'online' : 'offline'}`);
   append(status, el('i', 'online-dot-small'), user.online ? 'в сети' : (user.status || 'на связи'));
   const details = el('div', 'friend-card-details');
@@ -1640,7 +1768,10 @@ function updatePlayerDock(track = state.playingTrack) {
   const dock = document.querySelector('.player-dock'); if (!dock) return;
   dock.hidden = false;
   const copy = dock.querySelector('[data-role="dock-copy"]');
-  copy?.replaceChildren(el('strong', '', track.title), el('span', '', track.artist || track.ownerName || ''));
+  const artist = el('span');
+  if (track.artist && track.artist !== track.ownerName) artist.textContent = track.artist;
+  else appendFullName(artist, { fullName: track.ownerName, ownerVerified: track.ownerVerified });
+  copy?.replaceChildren(el('strong', '', track.title), artist);
   const favorite = dock.querySelector('[data-role="player-favorite"]');
   if (favorite) {
     favorite.dataset.id = track.id; favorite.classList.toggle('active', Boolean(track.favorite)); favorite.setAttribute('aria-pressed', String(Boolean(track.favorite)));
@@ -1692,7 +1823,10 @@ function renderTracks() {
   const rows = tracks.map((track) => {
     const row = el('article', 'glass-card track-row'); row.dataset.trackId = track.id;
     const cover = el('span', `avatar ${colorClass({ id: track.id })}`); cover.append(svgIcon('music', 18));
-    const copy = el('div', 'track-row-copy'); append(copy, el('strong', '', track.title), el('span', '', `${track.artist || track.ownerName} · ${track.ownerName}`));
+    const copy = el('div', 'track-row-copy'); const byline = el('span');
+    if (track.artist && track.artist !== track.ownerName) byline.append(document.createTextNode(`${track.artist} · `));
+    appendFullName(byline, { fullName: track.ownerName, ownerVerified: track.ownerVerified });
+    append(copy, el('strong', '', track.title), byline);
     const playing = state.playingTrack?.id === track.id && state.audio && !state.audio.paused;
     const play = actionButton(playing ? 'Пауза' : 'Играть', 'play-track', playing ? 'pause' : 'play', 'secondary-button'); play.dataset.id = track.id;
     const label = track.favorite ? 'Убрать из избранного' : 'В избранное';
@@ -1756,8 +1890,8 @@ function playNextTrack() {
 /* Clips */
 function buildClipsPage(base) {
   const actions = el('div', 'page-actions'); const fileInput = el('input'); fileInput.type = 'file'; fileInput.accept = 'video/mp4,video/webm,video/quicktime'; fileInput.hidden = true; fileInput.dataset.role = 'clip-file';
-  actions.append(fileInput, actionButton('Загрузить клип', 'choose-clip', 'upload', 'primary-button')); base.header.append(actions);
-  const filters = createMediaFilterBar(CLIP_FILTERS, 'set-clips-filter', 'Фильтр клипов', state.clipsFilter);
+  actions.append(fileInput, actionButton('Загрузить ритм', 'choose-clip', 'upload', 'primary-button')); base.header.append(actions);
+  const filters = createMediaFilterBar(CLIP_FILTERS, 'set-clips-filter', 'Фильтр ритмов', state.clipsFilter);
   const list = el('div', 'clip-grid'); list.dataset.role = 'clip-list'; base.content.append(filters, list); base.clipFilterBar = filters; base.clipList = list;
 }
 async function loadClips() {
@@ -1772,13 +1906,13 @@ function renderClips() {
   const clips = categoryClips.filter((clip) => !query || `${clip.caption || ''} ${clip.author.fullName} @${clip.author.username}`.toLocaleLowerCase('ru-RU').includes(query));
   if (!clips.length) {
     if (query) {
-      container.replaceChildren(emptyState('search', 'Клипы не найдены', 'Измените запрос или очистите поиск.', 'Очистить поиск', 'clear-global-search'));
+      container.replaceChildren(emptyState('search', 'Ритмы не найдены', 'Измените запрос или очистите поиск.', 'Очистить поиск', 'clear-global-search'));
     } else if (state.clipsFilter === 'mine') {
-      container.replaceChildren(emptyState('video', 'Ваших клипов пока нет', 'Загрузите короткое видео — оно появится в этом разделе.', 'Загрузить клип', 'choose-clip'));
+      container.replaceChildren(emptyState('video', 'Ваших ритмов пока нет', 'Загрузите короткое видео — оно появится в этом разделе.', 'Загрузить ритм', 'choose-clip'));
     } else if (state.clipsFilter === 'friends') {
-      container.replaceChildren(emptyState('video', 'У друзей пока нет клипов', 'Клипы друзей, доступные вам по настройкам приватности, появятся здесь.'));
+      container.replaceChildren(emptyState('video', 'У друзей пока нет ритмов', 'Ритмы друзей, доступные вам по настройкам приватности, появятся здесь.'));
     } else {
-      container.replaceChildren(emptyState('video', 'Открытых клипов пока нет', 'Здесь появятся клипы других пользователей, чьи профили доступны вам.'));
+      container.replaceChildren(emptyState('video', 'Открытых ритмов пока нет', 'Здесь появятся ритмы других пользователей, чьи профили доступны вам.'));
     }
     return;
   }
@@ -1806,8 +1940,8 @@ function updateClipCard(card, clip) {
   card.dataset.clipId = clip.id;
   const video = card.querySelector('[data-role="clip-video"]'); const source = safeMedia(clip.mediaUrl);
   if (video && video.dataset.mediaUrl !== source) { video.dataset.mediaUrl = source; video.src = source; }
-  if (video) video.setAttribute('aria-label', clip.caption || 'Клип');
-  card.querySelector('[data-role="clip-author"]').textContent = clip.author.fullName;
+  if (video) video.setAttribute('aria-label', clip.caption || 'Ритм');
+  const authorName = card.querySelector('[data-role="clip-author"]'); authorName.replaceChildren(); appendFullName(authorName, clip.author);
   card.querySelector('[data-role="clip-caption"]').textContent = clip.caption || 'Без описания';
   const like = card.querySelector('[data-action="like-clip"]'); like.dataset.id = clip.id; like.classList.toggle('liked', Boolean(clip.liked)); like.setAttribute('aria-pressed', String(Boolean(clip.liked))); like.querySelector('span').textContent = String(clip.likes || 0);
   const comments = card.querySelector('[data-action="focus-clip-comment"]'); comments.dataset.id = clip.id; comments.querySelector('span').textContent = `Комментарии · ${(clip.comments || []).length}`;
@@ -1817,14 +1951,14 @@ function updateClipCard(card, clip) {
 }
 function createClipCommentRow(comment) {
   const row = el('div', 'comment-row'); row.dataset.commentId = comment.id; row.append(avatar(comment.author, 'small'));
-  const copy = el('span'); copy.append(el('strong', '', comment.author.fullName), document.createTextNode(comment.content)); row.append(copy); return row;
+  const copy = el('span'); copy.append(fullNameElement('strong', '', comment.author), document.createTextNode(comment.content)); row.append(copy); return row;
 }
 function openClipModal() {
-  const { body, form } = createModal('Новый клип', 'Клип появится в разделе «Клипы». Автоматическая запись в ленте не создаётся.'); form.dataset.form = 'create-clip'; state.modal.type = 'create-clip';
+  const { body, form } = createModal('Новый ритм', 'Ритм появится в разделе «Ритмы». Автоматическая запись в ленте не создаётся.'); form.dataset.form = 'create-clip'; state.modal.type = 'create-clip';
   const caption = el('textarea'); caption.name = 'caption'; caption.maxLength = 500; caption.placeholder = 'Добавьте короткое описание…';
   const preview = el('video', 'clip-preview'); preview.controls = true; preview.src = state.clipDraft?.url || ''; preview.hidden = !state.clipDraft;
   const error = el('div', 'inline-error'); form.append(formField('Подпись', caption), preview, error);
-  const footer = el('div', 'modal-actions'); footer.append(actionButton('Отмена', 'close-modal', null, 'secondary-button')); const submit = el('button', 'primary-button', 'Опубликовать клип'); submit.type = 'submit'; footer.append(submit); form.append(footer); body.append(form);
+  const footer = el('div', 'modal-actions'); footer.append(actionButton('Отмена', 'close-modal', null, 'secondary-button')); const submit = el('button', 'primary-button', 'Опубликовать ритм'); submit.type = 'submit'; footer.append(submit); form.append(footer); body.append(form);
 }
 async function createClip(form) {
   const caption = new FormData(form).get('caption')?.toString().trim() || '';
@@ -1832,7 +1966,7 @@ async function createClip(form) {
   try {
     const media = await uploadDraft(state.clipDraft, 'video');
     await api('/api/clips', { method: 'POST', body: { caption, mediaId: media.id } });
-    disposeDraft(state.clipDraft); state.clipDraft = null; closeModal(); await loadClips(); toast('Клип опубликован.');
+    disposeDraft(state.clipDraft); state.clipDraft = null; closeModal(); await loadClips(); toast('Ритм опубликован.');
   } catch (error) { updateError(form, error.message); submit.disabled = false; }
 }
 
@@ -1859,7 +1993,7 @@ function renderProfile() {
   const main = el('div', 'profile-main'); const profileAvatar = avatar(profile, 'xlarge');
   if (profile.avatarUrl) { profileAvatar.dataset.action = 'open-profile-avatar'; profileAvatar.style.cursor = 'zoom-in'; }
   append(main, profileAvatar);
-  const identity = el('div', 'profile-identity'); append(identity, el('h1', '', profile.fullName), el('p', 'profile-handle', `@${profile.username}`));
+  const identity = el('div', 'profile-identity'); append(identity, fullNameElement('h1', '', profile), el('p', 'profile-handle', `@${profile.username}`));
   if (isOwn) {
     const status = actionButton(profile.status || 'Добавить статус', 'edit-status', 'edit', 'profile-status-trigger'); status.setAttribute('aria-label', 'Редактировать статус профиля'); identity.append(status);
   } else if (profile.status) identity.append(el('p', 'profile-status-text', profile.status));
@@ -1904,7 +2038,9 @@ function renderProfile() {
 
 function openProfileAvatar() {
   const profile = state.currentUserProfile || state.user; if (!profile?.avatarUrl) return;
-  const { body } = createModal(profile.fullName, `@${profile.username}`); const image = el('img', 'profile-avatar-large'); image.src = safeMedia(profile.avatarUrl); image.alt = `Аватар ${profile.fullName}`; body.append(image);
+  const { body, modal } = createModal(profile.fullName, `@${profile.username}`); const title = modal.querySelector('.modal-heading h2');
+  title.replaceChildren(); appendFullName(title, profile); modal.setAttribute('aria-label', profile.fullName);
+  const image = el('img', 'profile-avatar-large'); image.src = safeMedia(profile.avatarUrl); image.alt = `Аватар ${profile.fullName}`; body.append(image);
 }
 function profileFact(iconName, label, value) {
   const fact = el('div', 'profile-fact'); const icon = el('span', 'profile-fact-icon'); icon.append(svgIcon(iconName, 16));
@@ -1937,7 +2073,7 @@ function openEditProfileModal() {
   const education = textInput('education', 'Вуз, колледж или филиал', 'text', profile.education || ''); education.maxLength = 160; education.dataset.autocomplete = 'education';
   const work = textInput('work', 'Место работы или должность', 'text', profile.work || ''); work.maxLength = 160;
   const interests = textInput('interests', 'Интересы', 'text', profile.interests || ''); interests.maxLength = 240;
-  const status = textInput('status', 'Короткая строка о настроении', 'text', profile.status || ''); status.maxLength = 160;
+  const status = textInput('status', 'Короткая строка о настроении', 'text', profile.status || ''); status.maxLength = 50;
   const bio = el('textarea'); bio.name = 'bio'; bio.maxLength = 600; bio.rows = 4; bio.placeholder = 'Расскажите о себе…'; bio.value = profile.bio || '';
   append(grid,
     formField('Город', city), birthDate, formField('Пол', gender), formField('Школа', school),
@@ -1970,7 +2106,7 @@ async function saveProfile(form) {
 }
 function openStatusModal() {
   const { body, form } = createModal('Изменить статус', 'Короткая строка, которая появится в вашем профиле.'); form.dataset.form = 'update-status';
-  const input = textInput('status', 'Ваш статус', 'text', (state.currentUserProfile || state.user).status || ''); input.maxLength = 160;
+  const input = textInput('status', 'Ваш статус', 'text', (state.currentUserProfile || state.user).status || ''); input.maxLength = 50;
   const error = el('div', 'inline-error'); form.append(formField('Статус', input), error);
   const footer = el('div', 'modal-actions'); footer.append(actionButton('Отмена', 'close-modal', null, 'secondary-button')); const submit = el('button', 'primary-button', 'Сохранить'); submit.type = 'submit'; footer.append(submit); form.append(footer); body.append(form);
 }
@@ -1989,7 +2125,7 @@ async function openSettingsModal() {
   const visibility = selectInput('profileVisibility', [['public', 'Открытый'], ['friends', 'Только друзьям'], ['private', 'Закрытый']], privacy.profileVisibility || 'public'); visibility.dataset.setting = 'profileVisibility';
   const messagePrivacy = selectInput('messagePrivacy', [['everyone', 'Все пользователи'], ['friends', 'Только друзья'], ['nobody', 'Никто']], privacy.messagePrivacy || 'everyone'); messagePrivacy.dataset.setting = 'messagePrivacy';
   privacyGrid.append(formField('Кто видит профиль', visibility), formField('Кто может писать', messagePrivacy));
-  privacySection.append(privacyGrid, el('p', 'muted small', 'Правила видимости проверяются сервером для анкет, публикаций, клипов, треков и вложений.'));
+  privacySection.append(privacyGrid, el('p', 'muted small', 'Правила видимости проверяются сервером для анкет, публикаций, ритмов, треков и вложений.'));
   const fieldLabels = { birthDate: 'Дата рождения', city: 'Город', gender: 'Пол', school: 'Школа', education: 'Образование', work: 'Работа', interests: 'Интересы', bio: 'О себе', status: 'Статус' };
   const fieldGrid = el('div', 'settings-field-grid');
   for (const [key, label] of Object.entries(fieldLabels)) {
@@ -2035,7 +2171,7 @@ async function openSettingsModal() {
 function renderSettingsLists() {
   const blocked = document.querySelector('[data-role="blocked-users"]');
   if (blocked) blocked.replaceChildren(...(state.blockedUsers.length ? state.blockedUsers.map((user) => {
-    const row = el('div', 'settings-list-row'); append(row, avatar(user, 'small'), el('span', '', user.fullName)); const unblock = actionButton('Разблокировать', 'unblock-user', null, 'quiet-button'); unblock.dataset.id = user.id; row.append(unblock); return row;
+    const row = el('div', 'settings-list-row'); append(row, avatar(user, 'small'), fullNameElement('span', '', user)); const unblock = actionButton('Разблокировать', 'unblock-user', null, 'quiet-button'); unblock.dataset.id = user.id; row.append(unblock); return row;
   }) : [el('p', 'muted small', 'Чёрный список пуст.') ]));
   const sessions = document.querySelector('[data-role="session-list"]');
   if (sessions) sessions.replaceChildren(...(state.sessions.length ? state.sessions.map((session) => {
@@ -2572,10 +2708,12 @@ function connectRealtime() {
     if (state.currentPeer?.id === userId) { const status = document.querySelector('.conversation-profile-copy > span'); if (status) status.textContent = online ? 'в сети' : `@${state.currentPeer.username}`; }
   });
   socket.on('message:new', (row) => { void receiveSocketMessage(row).catch((error) => console.warn('Не удалось обновить переписку:', error)); });
+  socket.on('message:delivered', (receipt) => { applyMessageReceipt(receipt?.recipientId, receipt, 'delivered'); });
+  socket.on('message:read', (receipt) => { applyMessageReceipt(receipt?.readerId, receipt, 'read'); });
   socket.on('friend-request:new', ({ user } = {}) => {
     if (state.activePage === 'friends') void loadPeople(searchValue() || readPeopleFilters()).catch((error) => showPageError('friends', error.message));
     else void loadIncomingRequests().catch(() => {});
-    notifyUser('notifyFriendRequests', 'Новая заявка в друзья', user?.fullName || 'Пользователь');
+    notifyUser('notifyFriendRequests', 'Новая заявка в друзья', user ? { user } : 'Пользователь');
   });
   socket.on('friendship:update', () => {
     if (state.activePage === 'friends') void loadPeople(searchValue() || readPeopleFilters()).catch((error) => showPageError('friends', error.message));
@@ -2620,7 +2758,7 @@ async function logout() {
   revokeUrls(); state.peopleLoadToken++;
   Object.assign(state, {
     user: null, privateKey: null, keyBackup: null, currentPeer: null, currentUserProfile: null, viewingProfileId: null, viewedProfile: null,
-    chatSearch: '', chatList: [], users: [], friends: [], friendsLoaded: false, friendDataPromise: null, incomingRequests: [], usersQuery: '', posts: [], profilePosts: [], tracks: [], clips: [], musicFilter: 'mine', clipsFilter: 'mine', activeMessages: [], pendingMessageIds: new Set(),
+    chatSearch: '', chatList: [], failedChatMessages: new Map(), users: [], friends: [], friendsLoaded: false, friendDataPromise: null, incomingRequests: [], usersQuery: '', posts: [], profilePosts: [], tracks: [], clips: [], musicFilter: 'mine', clipsFilter: 'mine', activeMessages: [], pendingMessageIds: new Set(),
     globalSearchResults: null, globalSearchQuery: '', globalSearchLoadingQuery: '',
     settings: null, blockedUsers: [], sessions: [],
     postDraft: null, postDrafts: { photos: [], music: null, video: null, file: null }, trackDraft: null, clipDraft: null, profileAvatarDraft: null, typingPeerId: null, friendsFinderOpen: false,
@@ -2681,5 +2819,9 @@ root.addEventListener('click', (event) => {
 window.addEventListener('hashchange', () => {
   if (state.user) openSharedPostFromHash().catch((error) => toast(error.message));
 });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) void acknowledgeVisibleConversation();
+});
+window.addEventListener('focus', () => { void acknowledgeVisibleConversation(); });
 
 bootstrap();

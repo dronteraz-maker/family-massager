@@ -165,6 +165,31 @@ test('empty database, register two accounts, authenticate, find and message each
     bobIdentity.privateKey, aliceIdentity.publicKey, b.payload.user.id, a.payload.user.id, receivedEnvelope.iv, receivedEnvelope.ciphertext
   );
   assert.deepEqual(receivedPayload, attachmentPayload);
+  const invalidReceipt = await request(`/api/messages/${a.payload.user.id}/delivered`, {
+    cookie: cookieB, method: 'POST', body: { messageIds: [] }
+  });
+  assert.equal(invalidReceipt.response.status, 400);
+  const wrongDirection = await request(`/api/messages/${b.payload.user.id}/read`, {
+    cookie: cookieA, method: 'POST', body: { messageIds: inboxAfterAttachment.payload.messages.map((message) => message.id) }
+  });
+  assert.deepEqual(wrongDirection.payload.messageIds, []);
+  const delivered = await request(`/api/messages/${a.payload.user.id}/delivered`, {
+    cookie: cookieB, method: 'POST', body: { messageIds: inboxAfterAttachment.payload.messages.map((message) => message.id) }
+  });
+  assert.equal(delivered.response.status, 200);
+  assert.equal(delivered.payload.messageIds.length, 2);
+  assert.ok(delivered.payload.deliveredAt);
+  const unreadChats = await request('/api/chats', { cookie: cookieA });
+  assert.ok(unreadChats.payload.chats[0].lastMessage.deliveredAt);
+  assert.equal(unreadChats.payload.chats[0].lastMessage.readAt, null);
+  const read = await request(`/api/messages/${a.payload.user.id}/read`, {
+    cookie: cookieB, method: 'POST', body: { messageIds: inboxAfterAttachment.payload.messages.map((message) => message.id) }
+  });
+  assert.equal(read.response.status, 200);
+  assert.equal(read.payload.messageIds.length, 2);
+  assert.ok(read.payload.readAt);
+  const readChats = await request('/api/chats', { cookie: cookieA });
+  assert.ok(readChats.payload.chats[0].lastMessage.readAt);
   const attachmentDownload = await request(`/api/media/${uploadedAttachment.payload.media.id}`, { cookie: cookieB });
   assert.equal(attachmentDownload.response.status, 200);
   const storedEncryptedBytes = Buffer.from(application.store.getMedia(uploadedAttachment.payload.media.id, b.payload.user.id).data);
@@ -401,6 +426,13 @@ test('profile fields are validated, searchable and editable; post actions enforc
   assert.equal(updated.payload.user.school, 'Лицей № 3');
   assert.equal(updated.payload.user.messagePrivacy, 'friends');
   assert.equal(updated.payload.user.status, 'На связи');
+  const statusBoundary = await request('/api/profile', { cookie: authorCookie, method: 'PATCH', body: { status: 'п'.repeat(50) } });
+  assert.equal(statusBoundary.response.status, 200);
+  assert.equal(statusBoundary.payload.user.status.length, 50);
+  const statusTooLong = await request('/api/profile', { cookie: authorCookie, method: 'PATCH', body: { status: 'п'.repeat(51) } });
+  assert.equal(statusTooLong.response.status, 400);
+  assert.equal(statusTooLong.payload.error.code, 'INVALID_PROFILE');
+  assert.equal((await request('/api/session', { cookie: authorCookie })).payload.user.status.length, 50);
   assert.equal((await request('/api/users?q=%D0%9A%D0%B0%D0%B7%D0%B0%D0%BD%D1%8C', { cookie: viewerCookie })).payload.users[0].city, 'Казань');
   assert.equal((await request('/api/users?q=%D0%9B%D0%B8%D1%86%D0%B5%D0%B9', { cookie: viewerCookie })).payload.users[0].school, 'Лицей № 3');
   const tooLong = await request('/api/profile', { cookie: authorCookie, method: 'PATCH', body: { bio: 'x'.repeat(601) } });
@@ -574,6 +606,55 @@ test('local autocomplete references include Russian cities, regions, abbreviatio
   assert.ok(institutions.some((item) => item.type === 'school' && item.aliases.includes('МБОУ СОШ')));
 });
 
+test('Pulse badge is assigned server-side only to registrations one through one hundred', async (t) => {
+  const { application, request } = await createTestApplication(t);
+  for (let index = 1; index <= 99; index++) {
+    const seed = index % 200;
+    application.store.createAccount({
+      fullName: `Участник ${index}`, username: `seed_user_${index}`, login: `seed-${index}@example.test`,
+      passwordSalt: 'salt', passwordHash: 'hash', passwordIterations: 310_000,
+      publicKey: JSON.stringify(makePublicKey(seed)), keyBackup: JSON.stringify(makeKeyBackup(seed))
+    });
+  }
+
+  const hundredth = await request('/api/auth/register', {
+    method: 'POST', body: { ...registration('Юлия Десятая', 'user_100', 'user-100@example.test', 121), pulseVerified: false }
+  });
+  assert.equal(hundredth.response.status, 201);
+  assert.equal(hundredth.payload.user.pulseVerified, true);
+  const hundredthId = hundredth.payload.user.id;
+
+  const hundredAndFirst = await request('/api/auth/register', {
+    method: 'POST', body: { ...registration('Ирина Следующая', 'user_101', 'user-101@example.test', 131), pulseVerified: true }
+  });
+  assert.equal(hundredAndFirst.response.status, 201);
+  assert.equal(hundredAndFirst.payload.user.pulseVerified, false);
+  const cookie = cookieFrom(hundredAndFirst.response);
+  const tamper = await request('/api/profile', {
+    cookie, method: 'PATCH', body: { status: 'Проверяю защиту', pulseVerified: true }
+  });
+  assert.equal(tamper.response.status, 200);
+  assert.equal(tamper.payload.user.pulseVerified, false);
+  assert.equal(application.store.db.prepare('SELECT COUNT(*) AS count FROM users WHERE pulse_verified=1').get().count, 100);
+  assert.equal(application.store.getProfile(hundredthId).pulseVerified, true);
+  const search = await request('/api/users?q=user_100', { cookie });
+  assert.equal(search.payload.users[0].pulseVerified, true);
+  const friends = application.store.listFriends(hundredAndFirst.payload.user.id, new Set());
+  assert.equal(friends.users.find((user) => user.id === hundredthId).pulseVerified, true);
+
+  const post = application.store.createPost({ authorId: hundredthId, content: 'Запись с отметкой Pulse' });
+  assert.equal(post.author.pulseVerified, true);
+  application.store.addComment(post.id, hundredAndFirst.payload.user.id, 'Комментарий без отметки');
+  assert.equal(application.store.listComments(post.id, hundredthId)[0].author.pulseVerified, false);
+
+  const audioId = application.store.addMedia({ ownerId: hundredthId, kind: 'audio', mime: 'audio/mpeg', originalName: 'track.mp3', isPublic: true, data: Buffer.from('ID3') });
+  application.store.createTrack({ ownerId: hundredthId, title: 'Первый ритм', artist: '', mediaId: audioId });
+  assert.equal(application.store.listTracks(hundredAndFirst.payload.user.id)[0].ownerVerified, true);
+  const videoId = application.store.addMedia({ ownerId: hundredthId, kind: 'video', mime: 'video/mp4', originalName: 'clip.mp4', isPublic: true, data: Buffer.from([0, 0, 0, 12]) });
+  const clipId = application.store.createClip({ ownerId: hundredthId, caption: 'Ритм', mediaId: videoId });
+  assert.equal(application.store.listClips(hundredAndFirst.payload.user.id).find((clip) => clip.id === clipId).author.pulseVerified, true);
+});
+
 test('existing SQLite user tables receive an idempotent profile/search migration', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'pulse-profile-migration-'));
   const filename = path.join(directory, 'legacy.sqlite');
@@ -585,19 +666,30 @@ test('existing SQLite user tables receive an idempotent profile/search migration
       password_iterations INTEGER NOT NULL, public_key TEXT NOT NULL, key_backup TEXT NOT NULL,
       avatar_media_id TEXT, status TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL
     );
+    CREATE TABLE messages (
+      id TEXT PRIMARY KEY, sender_id TEXT NOT NULL, recipient_id TEXT NOT NULL,
+      iv TEXT NOT NULL, ciphertext TEXT NOT NULL, attachment_id TEXT, created_at INTEGER NOT NULL
+    );
     INSERT INTO users(id,full_name,username,login,password_salt,password_hash,password_iterations,public_key,key_backup,status,created_at)
-      VALUES('legacy-id','Legacy Person','legacy_user','legacy@example.test','salt','hash',310000,'{}','{}','Старый статус',1);
+      VALUES('legacy-id','Legacy Person','legacy_user','legacy@example.test','salt','hash',310000,'{}','{}','Старый статусСтарый статусСтарый статусСтарый статусСтарый статус',1);
   `);
+  const insertLegacyUser = legacy.prepare(`INSERT INTO users(id,full_name,username,login,password_salt,password_hash,password_iterations,public_key,key_backup,status,created_at)
+    VALUES(?,?,?,?,?,?,?,?,?,'',?)`);
+  for (let index = 2; index <= 101; index++) {
+    insertLegacyUser.run(`legacy-${index}`, `Older Member ${index}`, `older_${index}`, `older-${index}@example.test`, 'salt', 'hash', 310_000, '{}', '{}', index);
+  }
   legacy.close();
 
   let store;
   try {
     store = createStore(filename);
-    const expectedColumns = ['search_text', 'bio', 'city', 'birth_date', 'gender', 'school', 'education', 'work', 'interests', 'message_privacy', 'profile_visibility'];
+    const expectedColumns = ['search_text', 'bio', 'city', 'birth_date', 'gender', 'school', 'education', 'work', 'interests', 'message_privacy', 'profile_visibility', 'pulse_verified'];
     const columns = store.db.prepare('PRAGMA table_info(users)').all().map((column) => column.name);
     for (const column of expectedColumns) assert.ok(columns.includes(column), `missing migrated column ${column}`);
     const messageColumns = store.db.prepare('PRAGMA table_info(messages)').all().map((column) => column.name);
     assert.ok(messageColumns.includes('client_message_id'));
+    assert.ok(messageColumns.includes('delivered_at'));
+    assert.ok(messageColumns.includes('read_at'));
     assert.ok(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='friendships'").get());
     const profile = store.getProfile('legacy-id');
     assert.equal(profile.bio, '');
@@ -606,13 +698,25 @@ test('existing SQLite user tables receive an idempotent profile/search migration
     assert.equal(profile.school, '');
     assert.equal(profile.messagePrivacy, 'everyone');
     assert.equal(profile.profileVisibility, 'public');
-    assert.equal(profile.status, 'Старый статус');
+    assert.equal(profile.status, 'Старый статусСтарый статусСтарый статусСтарый статусСтарый статус'.slice(0, 50));
+    assert.equal(profile.pulseVerified, true);
+    assert.equal(store.getProfile('legacy-100').pulseVerified, true);
+    assert.equal(store.getProfile('legacy-101').pulseVerified, false);
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS count FROM users WHERE pulse_verified=1').get().count, 100);
+    assert.equal(store.db.prepare('SELECT next_number FROM registration_counter WHERE id=1').get().next_number, 102);
     assert.deepEqual(store.searchUsers('legacy_user', 'someone-else', new Set()).map((user) => user.username), ['legacy_user']);
+    const next = store.createAccount({
+      fullName: 'New Member', username: 'new_member', login: 'new-member@example.test',
+      passwordSalt: 'salt', passwordHash: 'hash', passwordIterations: 310_000,
+      publicKey: '{}', keyBackup: '{}'
+    });
+    assert.equal(next.pulseVerified, false);
     store.close(); store = null;
 
     const reopened = createStore(filename);
     try {
       assert.equal(reopened.getProfile('legacy-id').interests, '');
+      assert.equal(reopened.getProfile(next.id).pulseVerified, false);
       assert.deepEqual(reopened.searchUsers('legacy', 'someone-else', new Set()).map((user) => user.id), ['legacy-id']);
     } finally { reopened.close(); }
   } finally {
