@@ -255,6 +255,69 @@ test('clips, posts, comments, likes and protected media reject invalid input', a
   assert.equal(clipList.payload.clips[0].comments[0].content, 'Первый комментарий');
 });
 
+test('global search covers people, posts, music and clips without leaking private profiles or auto-posting media', async (t) => {
+  const { request } = await createTestApplication(t);
+  const owner = await request('/api/auth/register', { method: 'POST', body: registration('Aurora Creator', 'aurora_creator', 'aurora-owner@example.test', 61) });
+  const viewer = await request('/api/auth/register', { method: 'POST', body: registration('Search Viewer', 'search_viewer', 'search-viewer@example.test', 62) });
+  const hidden = await request('/api/auth/register', {
+    method: 'POST', body: { ...registration('Aurora Hidden', 'aurora_hidden', 'aurora-hidden@example.test', 63), profileVisibility: 'private' }
+  });
+  const ownerCookie = cookieFrom(owner.response); const viewerCookie = cookieFrom(viewer.response); const hiddenCookie = cookieFrom(hidden.response);
+
+  const audioUpload = await request('/api/media', {
+    cookie: ownerCookie, method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream', 'X-Media-Kind': 'audio', 'X-File-Name': 'aurora.mp3' },
+    body: Buffer.concat([Buffer.from('ID3'), Buffer.alloc(12)])
+  });
+  const track = await request('/api/tracks', {
+    cookie: ownerCookie, method: 'POST', body: { title: 'Aurora signal', artist: 'Pulse Ensemble', mediaId: audioUpload.payload.media.id }
+  });
+  assert.equal(track.response.status, 201);
+
+  const videoUpload = await request('/api/media', {
+    cookie: ownerCookie, method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream', 'X-Media-Kind': 'video', 'X-File-Name': 'aurora.mp4' },
+    body: Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(16)])
+  });
+  const clip = await request('/api/clips', {
+    cookie: ownerCookie, method: 'POST', body: { caption: 'Aurora short film', mediaId: videoUpload.payload.media.id }
+  });
+  assert.equal(clip.response.status, 201);
+
+  const hiddenAudioUpload = await request('/api/media', {
+    cookie: hiddenCookie, method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream', 'X-Media-Kind': 'audio', 'X-File-Name': 'aurora-private.mp3' },
+    body: Buffer.concat([Buffer.from('ID3'), Buffer.alloc(12)])
+  });
+  const hiddenTrack = await request('/api/tracks', {
+    cookie: hiddenCookie, method: 'POST', body: { title: 'Aurora private melody', artist: 'Hidden Artist', mediaId: hiddenAudioUpload.payload.media.id }
+  });
+  assert.equal(hiddenTrack.response.status, 201);
+  const hiddenVideoUpload = await request('/api/media', {
+    cookie: hiddenCookie, method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream', 'X-Media-Kind': 'video', 'X-File-Name': 'aurora-private.mp4' },
+    body: Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(16)])
+  });
+  const hiddenClip = await request('/api/clips', {
+    cookie: hiddenCookie, method: 'POST', body: { caption: 'Aurora private short film', mediaId: hiddenVideoUpload.payload.media.id }
+  });
+  assert.equal(hiddenClip.response.status, 201);
+  assert.deepEqual((await request('/api/posts?mine=1', { cookie: ownerCookie })).payload.posts, [], 'track and clip uploads must not create feed posts');
+
+  const publicPost = await request('/api/posts', { cookie: ownerCookie, method: 'POST', body: { content: 'A quiet Aurora night.' } });
+  const privatePost = await request('/api/posts', { cookie: hiddenCookie, method: 'POST', body: { content: 'Aurora secret note.' } });
+  assert.equal(publicPost.response.status, 201); assert.equal(privatePost.response.status, 201);
+  const search = await request('/api/search?q=aurora', { cookie: viewerCookie });
+  assert.equal(search.response.status, 200);
+  assert.deepEqual(search.payload.results.people.map((user) => user.id), [owner.payload.user.id]);
+  assert.deepEqual(search.payload.results.posts.map((post) => post.id), [publicPost.payload.post.id]);
+  assert.deepEqual(search.payload.results.music.map((item) => item.id), [track.payload.track.id]);
+  assert.deepEqual(search.payload.results.clips.map((item) => item.id), [clip.payload.clip.id]);
+  assert.deepEqual(search.payload.results.people.map((user) => user.id).includes(hidden.payload.user.id), false);
+  const empty = await request('/api/search?q=not-a-match', { cookie: viewerCookie });
+  assert.deepEqual(empty.payload.results, { people: [], posts: [], music: [], clips: [] });
+});
+
 test('registration requires city and valid birth date', async (t) => {
   const { request } = await createTestApplication(t);
   for (const body of [
@@ -408,6 +471,12 @@ test('friend requests, mutual acceptance and friendship removal persist in SQLit
   assert.equal(mutual.response.status, 200);
   assert.equal(mutual.payload.status, 'accepted');
   assert.equal((await request('/api/friends', { cookie: cookieAlice })).payload.friends[0].id, bob.payload.user.id);
+
+  const declinedRequest = await request(`/api/friends/${carol.payload.user.id}/request`, { cookie: cookieBob, method: 'POST', body: {} });
+  assert.equal(declinedRequest.payload.status, 'pending-outgoing');
+  const declined = await request(`/api/friends/${bob.payload.user.id}`, { cookie: cookieCarol, method: 'DELETE' });
+  assert.equal(declined.response.status, 200);
+  assert.deepEqual((await request('/api/friends', { cookie: cookieCarol })).payload.incomingRequests, []);
 
   const carolRequest = await request(`/api/friends/${carol.payload.user.id}/request`, { cookie: cookieAlice, method: 'POST', body: {} });
   assert.equal(carolRequest.payload.status, 'pending-outgoing');

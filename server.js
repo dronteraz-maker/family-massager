@@ -249,6 +249,21 @@ function createApplication(options = {}) {
     res.json({ ok: true });
   });
 
+  app.get('/api/search', requireAuth, (req, res) => {
+    const query = String(req.query.q || '').normalize('NFKC').trim().slice(0, 80);
+    const results = { people: [], posts: [], music: [], clips: [] };
+    if (!query) return res.json({ query, results });
+    const needle = query.toLocaleLowerCase('ru-RU');
+    const includes = (value) => String(value || '').normalize('NFKC').toLocaleLowerCase('ru-RU').includes(needle);
+    results.people = store.searchUsers(query, req.user.id, onlineSet).slice(0, 4);
+    results.posts = store.listPosts(req.user.id, false, 'all')
+      .filter((post) => includes(`${post.content} ${post.author.fullName} @${post.author.username}`)).slice(0, 4);
+    results.music = store.listTracks(req.user.id)
+      .filter((track) => includes(`${track.title} ${track.artist} ${track.ownerName}`)).slice(0, 4);
+    results.clips = store.listClips(req.user.id)
+      .filter((clip) => includes(`${clip.caption} ${clip.author.fullName} @${clip.author.username}`)).slice(0, 4);
+    res.json({ query, results });
+  });
   app.get('/api/users', requireAuth, (req, res) => {
     const filters = {};
     for (const key of ['firstName', 'lastName', 'username', 'city', 'gender', 'school', 'education', 'work']) {
@@ -300,6 +315,7 @@ function createApplication(options = {}) {
     if (!store.getAccount(peerId) || peerId === req.user.id) return jsonError(res, 404, 'Связь не найдена.', 'FRIENDSHIP_NOT_FOUND');
     const removed = store.removeFriendship(req.user.id, peerId);
     if (!removed) return jsonError(res, 404, 'Заявка или дружба не найдена.', 'FRIENDSHIP_NOT_FOUND');
+    io.to(`user:${req.user.id}`).to(`user:${peerId}`).emit('friendship:update', { status: 'removed' });
     res.json({ removed: true });
   });
   app.patch('/api/profile', requireAuth, (req, res) => {

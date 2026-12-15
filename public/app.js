@@ -54,13 +54,21 @@ const FRIEND_FILTERS = [
   ['work', 'Работа', 'Компания или должность']
 ];
 
+const SEARCH_CATEGORIES = [
+  { key: 'people', label: 'Люди', page: 'friends', icon: 'users' },
+  { key: 'posts', label: 'Публикации', page: 'feed', icon: 'pulse' },
+  { key: 'music', label: 'Музыка', page: 'music', icon: 'music' },
+  { key: 'clips', label: 'Клипы', page: 'clips', icon: 'video' }
+];
+
 const state = {
   user: null, privateKey: null, keyBackup: null, hasAccounts: true, authMode: 'login', unlockMode: false,
-  pages: {}, activePage: 'chats', currentPeer: null, chatList: [], chatSearch: '', users: [], usersQuery: '', searchTimer: null,
-  friends: [], incomingRequests: [], friendsFinderOpen: false, peopleLoadToken: 0,
+  pages: {}, activePage: 'chats', currentPeer: null, chatList: [], chatSearch: '', users: [], usersQuery: '', globalSearchTimer: null, peopleSearchTimer: null,
+  friends: [], incomingRequests: [], friendsFinderOpen: false, peopleLoadToken: 0, friendPollTimer: null, incomingLoadToken: 0,
   referenceData: { cities: [], institutions: [] }, referenceDataPromise: null,
   posts: [], profilePosts: [], profileTracks: [], profileClips: [], viewedProfile: null, viewingProfileId: null,
   tracks: [], clips: [], activeMessages: [], pendingMessageIds: new Set(), expandedPostId: null, chatLoadToken: 0,
+  globalSearchResults: null, globalSearchToken: 0, globalSearchQuery: '', globalSearchLoadingQuery: '',
   feedFilter: 'all', settings: null, blockedUsers: [], sessions: [], notificationAudioContext: null,
   modal: null, socket: null, audio: null, playingTrack: null, recording: null,
   postDraft: null, postDrafts: { photos: [], music: null, video: null, file: null }, trackDraft: null, clipDraft: null, profileAvatarDraft: null, avatarData: null, selectedFile: null,
@@ -298,39 +306,89 @@ function birthDateField(labelText, initialIso = '', { required = false } = {}) {
     for (const [value, text] of values) { const option = el('option', '', text); option.value = value; select.append(option); }
     return select;
   };
-  const day = makeSelect('day', 'День рождения', 'День', Array.from({ length: 31 }, (_, index) => {
-    const value = String(index + 1).padStart(2, '0'); return [value, value];
-  }));
   const monthNames = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
+  const day = makeSelect('day', 'День рождения', 'День', []);
   const month = makeSelect('month', 'Месяц рождения', 'Месяц', monthNames.map((name, index) => [String(index + 1).padStart(2, '0'), name]));
   const currentYear = new Date().getFullYear();
   const year = makeSelect('year', 'Год рождения', 'Год', Array.from({ length: currentYear - 1899 }, (_, index) => {
     const value = String(currentYear - index); return [value, value];
   }));
   const hidden = el('input'); hidden.type = 'hidden'; hidden.name = 'birthDate'; hidden.dataset.role = 'birth-date-value';
-  append(parts, day, month, year); field.append(parts, hidden);
+  const help = el('span', 'birth-date-help'); help.setAttribute('aria-live', 'polite');
+  append(parts, day, month, year); field.append(parts, hidden, help);
   const requiredMessage = 'Укажите день, месяц и год рождения.';
   const pad = (value) => String(value).padStart(2, '0');
+  const isLeapYear = (value) => value % 4 === 0 && (value % 100 !== 0 || value % 400 === 0);
+  const daysInSelectedMonth = () => {
+    const monthNumber = Number(month.value); const yearNumber = Number(year.value);
+    if (!monthNumber) return 31;
+    if (monthNumber === 2) return yearNumber && !isLeapYear(yearNumber) ? 28 : 29;
+    return [4, 6, 9, 11].includes(monthNumber) ? 30 : 31;
+  };
+  let adjustmentMessage = '';
+  const updateDays = () => {
+    const previousDay = day.value; const maxDays = daysInSelectedMonth();
+    const blank = el('option', '', 'День'); blank.value = '';
+    day.replaceChildren(blank, ...Array.from({ length: maxDays }, (_, index) => {
+      const value = pad(index + 1); const option = el('option', '', value); option.value = value; return option;
+    }));
+    if (!previousDay) { day.value = ''; return null; }
+    const previousNumber = Number(previousDay);
+    if (previousNumber <= maxDays) { day.value = pad(previousNumber); return null; }
+    day.value = pad(maxDays);
+    return { previousNumber, adjustedNumber: maxDays, maxDays };
+  };
   const toIso = () => {
     if (!day.value || !month.value || !year.value) return '';
     const iso = `${String(year.value).padStart(4, '0')}-${pad(month.value)}-${pad(day.value)}`;
     const date = new Date(`${iso}T00:00:00.000Z`);
-    return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === iso && iso <= new Date().toISOString().slice(0, 10) ? iso : '';
+    return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === iso ? iso : '';
   };
   const sync = () => {
     hidden.value = toIso();
     for (const select of [day, month, year]) select.setCustomValidity('');
-    if (!required && !day.value && !month.value && !year.value) return;
+    if (!required && !day.value && !month.value && !year.value) { help.textContent = ''; return; }
     if (!day.value || !month.value || !year.value) {
       const missing = [day, month, year].find((select) => !select.value) || day;
-      missing.setCustomValidity(requiredMessage);
-    } else if (!hidden.value) day.setCustomValidity('Выберите существующую дату не позднее сегодняшнего дня.');
+      missing.setCustomValidity(requiredMessage); help.textContent = requiredMessage;
+      return;
+    }
+    const monthNumber = Number(month.value); const yearNumber = Number(year.value); const dayNumber = Number(day.value);
+    const maxDays = daysInSelectedMonth();
+    if (dayNumber > maxDays) {
+      const reason = `Дата не существует: в ${monthNames[monthNumber - 1].toLocaleLowerCase('ru-RU')} ${yearNumber} года ${maxDays} ${maxDays === 1 ? 'день' : maxDays < 5 ? 'дня' : 'дней'}.`;
+      day.setCustomValidity(reason); help.textContent = reason;
+      return;
+    }
+    if (!hidden.value) {
+      const reason = 'Выберите существующую дату рождения.';
+      day.setCustomValidity(reason); help.textContent = reason;
+      return;
+    }
+    const todayIso = new Date().toISOString().slice(0, 10);
+    if (hidden.value > todayIso) {
+      const reason = 'Дата рождения не может быть в будущем.';
+      day.setCustomValidity(reason); help.textContent = reason;
+      return;
+    }
+    help.textContent = adjustmentMessage;
   };
-  for (const select of [day, month, year]) select.addEventListener('change', sync);
+  for (const select of [day, month, year]) select.addEventListener('change', () => {
+    adjustmentMessage = '';
+    const adjustment = updateDays();
+    if (adjustment) {
+      const monthLabel = month.value ? monthNames[Number(month.value) - 1].toLocaleLowerCase('ru-RU') : 'выбранном месяце';
+      const yearLabel = year.value ? ` ${year.value} года` : '';
+      adjustmentMessage = `В ${monthLabel}${yearLabel} нет ${adjustment.previousNumber}-го числа — выбран ${adjustment.adjustedNumber}-й день.`;
+    }
+    sync();
+  });
   if (initialIso) {
     const match = String(initialIso).match(/^(\d{4})-(\d{2})-(\d{2})$/);
-    if (match) { year.value = String(Number(match[1])); month.value = match[2]; day.value = match[3]; }
-  }
+    if (match) {
+      year.value = String(Number(match[1])); month.value = match[2]; updateDays(); day.value = match[3];
+    } else updateDays();
+  } else updateDays();
   sync();
   return field;
 }
@@ -351,10 +409,12 @@ function showAuth({ mode = 'login', hasAccounts = true, unlock = false, prefillL
   document.title = 'ПУЛЬС — ближе к людям'; document.body.classList.remove('pulse-fixed-layout', 'pulse-feed-layout');
   root.replaceChildren();
   const shell = el('main', 'auth-shell'); shell.append(el('div', 'auth-backdrop'));
-  const ecg = document.createElementNS(SVG_NS, 'svg'); ecg.setAttribute('class', 'auth-ecg'); ecg.setAttribute('viewBox', '0 0 1200 100'); ecg.setAttribute('preserveAspectRatio', 'none'); ecg.setAttribute('aria-hidden', 'true');
-  const ecgPath = 'M0 52 H280 L304 52 L320 45 L337 60 L355 19 L375 83 L394 52 H1200';
-  for (const className of ['auth-ecg-base', 'auth-ecg-runner']) { const path = document.createElementNS(SVG_NS, 'path'); path.setAttribute('class', className); path.setAttribute('d', ecgPath); ecg.append(path); }
-  shell.append(ecg);
+  for (const side of ['left', 'right']) {
+    const ecg = document.createElementNS(SVG_NS, 'svg'); ecg.setAttribute('class', `auth-ecg auth-ecg-${side}`); ecg.setAttribute('viewBox', '0 0 360 100'); ecg.setAttribute('preserveAspectRatio', 'none'); ecg.setAttribute('aria-hidden', 'true');
+    const ecgPath = 'M0 52 H60 L76 52 L89 45 L101 61 L117 15 L132 84 L150 52 H360';
+    for (const className of ['auth-ecg-base', 'auth-ecg-runner']) { const path = document.createElementNS(SVG_NS, 'path'); path.setAttribute('class', className); path.setAttribute('d', ecgPath); path.setAttribute('pathLength', '1000'); ecg.append(path); }
+    shell.append(ecg);
+  }
   const card = el('section', 'auth-card');
   append(card, authLogo());
   const title = el('h1', 'auth-title', unlock ? 'Разблокировать профиль' : (mode === 'register' ? 'Создайте свой Пульс' : 'С возвращением'));
@@ -371,8 +431,8 @@ function showAuth({ mode = 'login', hasAccounts = true, unlock = false, prefillL
   if (mode === 'register' && !unlock) {
     form.classList.add('auth-register-form');
     const row = el('div', 'auth-grid auth-account-grid');
-    const firstName = textInput('firstName', 'Например, Анна'); firstName.autocomplete = 'given-name'; firstName.required = true; firstName.maxLength = 40;
-    const lastName = textInput('lastName', 'Например, Петрова'); lastName.autocomplete = 'family-name'; lastName.required = true; lastName.maxLength = 40;
+    const firstName = textInput('firstName', 'Имя'); firstName.autocomplete = 'given-name'; firstName.required = true; firstName.maxLength = 40;
+    const lastName = textInput('lastName', 'Фамилия'); lastName.autocomplete = 'family-name'; lastName.required = true; lastName.maxLength = 40;
     const username = textInput('username', 'Имя в Пульсе'); username.autocomplete = 'username'; username.required = true; username.minLength = 3; username.maxLength = 24;
     const login = textInput('login', 'Email или логин'); login.autocomplete = 'email'; login.required = true; login.maxLength = 254;
     const password = textInput('password', 'Не менее 10 символов', 'password'); password.autocomplete = 'new-password'; password.required = true; password.minLength = 10; password.maxLength = 128; password.dataset.role = 'password-strength';
@@ -392,7 +452,7 @@ function showAuth({ mode = 'login', hasAccounts = true, unlock = false, prefillL
     const profileSection = el('section', 'auth-profile-section');
     profileSection.append(el('h2', 'auth-profile-title', 'Анкета'));
     const profileGrid = el('div', 'auth-grid auth-profile-grid');
-    const city = textInput('city', 'Например, Ростов-на-Дону'); city.maxLength = 100; city.required = true; city.dataset.autocomplete = 'city'; city.classList.add('city-input');
+    const city = textInput('city', 'Город'); city.maxLength = 100; city.required = true; city.dataset.autocomplete = 'city'; city.classList.add('city-input');
     const cityRequiredMessage = 'Укажите город — это поле обязательно для регистрации.';
     city.setCustomValidity(cityRequiredMessage);
     city.addEventListener('input', () => city.setCustomValidity(city.value.trim() ? '' : cityRequiredMessage));
@@ -401,7 +461,7 @@ function showAuth({ mode = 'login', hasAccounts = true, unlock = false, prefillL
     const school = textInput('school', 'Школа или сокращение'); school.maxLength = 160; school.dataset.autocomplete = 'school';
     const education = textInput('education', 'Вуз, колледж или филиал'); education.maxLength = 160; education.dataset.autocomplete = 'education';
     const work = textInput('work', 'Компания или должность'); work.maxLength = 160;
-    const interests = textInput('interests', 'Например, музыка, путешествия'); interests.maxLength = 240;
+    const interests = textInput('interests', 'Интересы'); interests.maxLength = 240;
     const bio = el('textarea'); bio.name = 'bio'; bio.maxLength = 600; bio.rows = 2; bio.placeholder = 'Коротко расскажите о себе…';
     profileGrid.append(
       formField('Город', city), birthDate, formField('Пол', gender), formField('Школа', school),
@@ -530,6 +590,12 @@ async function mountApplication() {
   updateHeaderUser();
   switchPage(state.activePage, false);
   connectRealtime();
+  void refreshChats().catch((error) => showPageError('chats', error.message));
+  void loadIncomingRequests().catch(() => {});
+  clearInterval(state.friendPollTimer);
+  state.friendPollTimer = setInterval(() => {
+    if (state.user) void loadIncomingRequests().catch(() => {});
+  }, 30_000);
 }
 function buildHeader() {
   const appHeader = el('div', 'app-header');
@@ -539,9 +605,13 @@ function buildHeader() {
   const pulsePath = document.createElementNS(SVG_NS, 'path'); pulsePath.setAttribute('d', icons.pulse[0][1].d); svg.append(pulsePath); mark.append(svg);
   append(brand, mark, el('span', 'brand-word', 'ПУЛЬС'), el('span', 'brand-caption', 'Люди · Музыка · Больше, чем общение'));
   const actions = el('div', 'header-actions');
-  const searchLabel = el('label', 'global-search'); searchLabel.append(svgIcon('search', 17));
-  const search = el('input'); search.type = 'search'; search.placeholder = 'Поиск по Пульсу…'; search.autocomplete = 'off'; search.setAttribute('aria-label', 'Поиск по Пульсу'); search.dataset.role = 'global-search'; searchLabel.append(search);
-  const notifications = iconButton('notifications', 'bell', 'Уведомления'); notifications.classList.add('notification-button');
+  const searchLabel = el('div', 'global-search'); searchLabel.append(svgIcon('search', 17));
+  const search = el('input'); search.type = 'search'; search.maxLength = 80; search.placeholder = 'Поиск по Пульсу…'; search.autocomplete = 'off'; search.setAttribute('aria-label', 'Поиск по Пульсу'); search.setAttribute('role', 'combobox'); search.setAttribute('aria-autocomplete', 'list'); search.setAttribute('aria-haspopup', 'listbox'); search.setAttribute('aria-controls', 'global-search-results'); search.setAttribute('aria-expanded', 'false'); search.dataset.role = 'global-search';
+  const clearSearch = iconButton('clear-global-search', 'close', 'Очистить поиск', 'global-search-clear'); clearSearch.hidden = true;
+  const searchDropdown = el('div', 'global-search-dropdown'); searchDropdown.id = 'global-search-results'; searchDropdown.hidden = true; searchDropdown.setAttribute('role', 'region'); searchDropdown.setAttribute('aria-label', 'Результаты поиска'); searchDropdown.setAttribute('aria-live', 'polite');
+  append(searchLabel, search, clearSearch, searchDropdown);
+  const notifications = iconButton('notifications', 'bell', 'Уведомления'); notifications.classList.add('notification-button'); notifications.setAttribute('aria-haspopup', 'dialog');
+  const notificationCount = el('span', 'notification-count'); notificationCount.dataset.role = 'notifications-count'; notificationCount.hidden = true; notifications.append(notificationCount);
   const profile = el('button', 'profile-trigger'); profile.type = 'button'; profile.dataset.action = 'navigate'; profile.dataset.page = 'profile';
   append(profile, avatar(state.user, 'small'), (() => { const copy = el('span', 'profile-trigger-copy'); append(copy, el('strong', '', state.user.fullName), `@${state.user.username}`); return copy; })());
   append(actions, searchLabel, notifications, profile); append(header, brand, actions);
@@ -587,6 +657,12 @@ function switchPage(name, load = true) {
   });
   const search = document.querySelector('[data-role="global-search"]');
   if (search) search.placeholder = name === 'friends' ? 'Найти человека…' : 'Поиск по Пульсу…';
+  if (name === 'chats') {
+    state.chatSearch = search?.value.trim() || '';
+    const chatSearch = document.querySelector('[data-role="chat-search"]');
+    if (chatSearch) chatSearch.value = state.chatSearch;
+    renderChatList();
+  }
   if (load) void refreshPage(name);
 }
 async function refreshPage(name) {
@@ -594,7 +670,7 @@ async function refreshPage(name) {
   try {
     if (name === 'feed') await loadPosts(false);
     else if (name === 'chats') await refreshChats();
-    else if (name === 'friends') await loadPeople(readPeopleFilters());
+    else if (name === 'friends') await loadPeople(searchValue() || readPeopleFilters());
     else if (name === 'music') await loadTracks();
     else if (name === 'clips') await loadClips();
     else if (name === 'profile') await loadProfile();
@@ -615,6 +691,90 @@ function clearPageError(name) {
 }
 function searchValue() {
   return document.querySelector('[data-role="global-search"]')?.value?.trim() || '';
+}
+function closeGlobalSearch(collapse = true) {
+  const wrapper = document.querySelector('.global-search'); const dropdown = wrapper?.querySelector('.global-search-dropdown');
+  const input = wrapper?.querySelector('[data-role="global-search"]');
+  if (dropdown) dropdown.hidden = true;
+  input?.setAttribute('aria-expanded', 'false');
+  if (collapse) {
+    clearTimeout(state.globalSearchTimer); state.globalSearchTimer = null;
+    if (state.globalSearchLoadingQuery) { state.globalSearchToken++; state.globalSearchLoadingQuery = ''; }
+    wrapper?.classList.remove('search-open');
+  }
+}
+function renderGlobalSearchLoading(query) {
+  const wrapper = document.querySelector('.global-search'); const dropdown = wrapper?.querySelector('.global-search-dropdown');
+  if (!wrapper || !dropdown || !query) return closeGlobalSearch();
+  wrapper.classList.add('search-open'); dropdown.hidden = false;
+  wrapper.querySelector('[data-role="global-search"]')?.setAttribute('aria-expanded', 'true');
+  const heading = el('div', 'global-search-dropdown-heading'); append(heading, el('strong', '', 'Поиск по Пульсу'), el('span', '', `«${query}»`));
+  dropdown.replaceChildren(heading, el('p', 'global-search-loading', 'Ищем людей, публикации, музыку и клипы…'));
+}
+function createGlobalSearchResult(kind, item) {
+  const button = el('button', 'global-search-result'); button.type = 'button'; button.dataset.action = kind === 'people' ? 'open-user-profile' : 'open-global-search-result'; button.dataset.kind = kind; button.dataset.id = item.id;
+  const copy = el('span', 'global-search-result-copy');
+  if (kind === 'people') {
+    button.append(avatar(item, 'small')); append(copy, el('strong', '', item.fullName), el('small', '', `@${item.username}`));
+  } else if (kind === 'posts') {
+    button.append(svgIcon('pulse', 19)); append(copy, el('strong', '', item.author.fullName), el('small', '', item.content || 'Публикация без текста'));
+  } else if (kind === 'music') {
+    button.append(svgIcon('music', 19)); append(copy, el('strong', '', item.title), el('small', '', `${item.artist || item.ownerName} · ${item.ownerName}`));
+  } else {
+    button.append(svgIcon('video', 19)); append(copy, el('strong', '', item.caption || 'Клип'), el('small', '', item.author.fullName));
+  }
+  button.append(copy); return button;
+}
+function renderGlobalSearchResults(results, query = searchValue()) {
+  const wrapper = document.querySelector('.global-search'); const dropdown = wrapper?.querySelector('.global-search-dropdown');
+  if (!wrapper || !dropdown || !query) return closeGlobalSearch();
+  wrapper.classList.add('search-open'); dropdown.hidden = false;
+  wrapper.querySelector('[data-role="global-search"]')?.setAttribute('aria-expanded', 'true');
+  const heading = el('div', 'global-search-dropdown-heading');
+  append(heading, el('strong', '', 'Результаты поиска'), el('span', '', `«${query}»`));
+  dropdown.replaceChildren(heading);
+  if (!results) { dropdown.append(el('p', 'global-search-loading', 'Поиск временно недоступен. Попробуйте ещё раз.')); return; }
+  const total = SEARCH_CATEGORIES.reduce((count, category) => count + (results[category.key] || []).length, 0);
+  if (!total) dropdown.append(el('p', 'global-search-no-results', 'Ничего не найдено. Попробуйте изменить запрос.'));
+  for (const category of SEARCH_CATEGORIES) {
+    const items = results[category.key] || [];
+    const section = el('section', 'global-search-category');
+    const title = el('strong', '', `${category.label} · ${items.length}`);
+    const showAll = actionButton('Все', 'open-global-search-category', 'chevron', 'quiet-button global-search-show-all'); showAll.dataset.kind = category.key;
+    const subheading = el('div', 'global-search-category-heading'); append(subheading, title, showAll); section.append(subheading);
+    if (items.length) for (const item of items) section.append(createGlobalSearchResult(category.key, item));
+    else section.append(el('p', 'global-search-category-empty', 'Совпадений нет'));
+    dropdown.append(section);
+  }
+}
+async function requestGlobalSearch(rawQuery) {
+  const query = String(rawQuery || '').trim().slice(0, 80);
+  const clearButton = document.querySelector('.global-search-clear');
+  if (clearButton) clearButton.hidden = !query;
+  if (!query) {
+    state.globalSearchToken++; state.globalSearchResults = null; state.globalSearchQuery = ''; state.globalSearchLoadingQuery = '';
+    closeGlobalSearch(); return;
+  }
+  if (state.globalSearchQuery === query && state.globalSearchResults) { renderGlobalSearchResults(state.globalSearchResults, query); return; }
+  if (state.globalSearchLoadingQuery === query) { renderGlobalSearchLoading(query); return; }
+  const token = ++state.globalSearchToken; state.globalSearchQuery = query; state.globalSearchLoadingQuery = query; state.globalSearchResults = null;
+  renderGlobalSearchLoading(query);
+  try {
+    const response = await api(`/api/search?q=${encodeURIComponent(query)}`);
+    if (token !== state.globalSearchToken || query !== searchValue()) return;
+    state.globalSearchLoadingQuery = ''; state.globalSearchResults = response.results || { people: [], posts: [], music: [], clips: [] };
+    renderGlobalSearchResults(state.globalSearchResults, query);
+  } catch {
+    if (token !== state.globalSearchToken || query !== searchValue()) return;
+    state.globalSearchLoadingQuery = ''; renderGlobalSearchResults(null, query);
+  }
+}
+async function clearGlobalSearch() {
+  clearTimeout(state.globalSearchTimer); state.globalSearchTimer = null;
+  const input = document.querySelector('[data-role="global-search"]'); if (input) input.value = '';
+  const clearButton = document.querySelector('.global-search-clear'); if (clearButton) clearButton.hidden = true;
+  state.globalSearchToken++; state.globalSearchResults = null; state.globalSearchQuery = ''; state.globalSearchLoadingQuery = '';
+  closeGlobalSearch(); await applyGlobalSearch('');
 }
 function readPeopleFilters() {
   return Object.fromEntries(FRIEND_FILTERS.map(([key]) => [
@@ -639,6 +799,12 @@ function buildFeedPage(base) {
   const aside = el('aside', 'feed-aside');
   const asidePanel = el('section', 'glass-card aside-panel'); append(asidePanel, el('h2', '', 'Ваш круг'), el('p', '', 'Здесь появятся публикации людей, которых вы найдёте в Пульсе.'), actionButton('Найти людей', 'navigate-friends', 'users', 'secondary-button'));
   append(main, filters, list); append(aside, asidePanel); append(layout, main, aside); base.content.append(layout);
+}
+function setFeedFilterState(filter) {
+  state.feedFilter = ['friends', 'recommendations', 'all'].includes(filter) ? filter : 'all';
+  document.querySelectorAll('.feed-filter').forEach((button) => {
+    const active = button.dataset.filter === state.feedFilter; button.classList.toggle('active', active); button.setAttribute('aria-pressed', String(active));
+  });
 }
 async function loadPosts(mineOnly = false) {
   const query = mineOnly ? '?mine=1' : `?filter=${encodeURIComponent(state.feedFilter)}`;
@@ -698,7 +864,7 @@ function renderPostCard(post) {
   renderPostAttachments(post, card);
   if (post.poll) card.append(renderPoll(post));
   const controls = el('div', 'post-controls');
-  const like = el('button', `post-like ${post.liked ? 'liked' : ''}`); like.type = 'button'; like.dataset.action = 'like-post'; like.dataset.id = post.id; append(like, svgIcon('heart', 16), el('span', '', String(post.likes || 0)));
+  const like = el('button', `post-like ${post.liked ? 'liked' : ''}`); like.type = 'button'; like.dataset.action = 'like-post'; like.dataset.id = post.id; like.setAttribute('aria-pressed', String(Boolean(post.liked))); append(like, svgIcon('pulse', 16), el('span', '', String(post.likes || 0)));
   const comments = el('button', ''); comments.type = 'button'; comments.dataset.action = 'focus-post-comment'; comments.dataset.id = post.id; append(comments, svgIcon('comment', 16), el('span', '', `Комментарии · ${(post.comments || []).length}`));
   const share = el('button', ''); share.type = 'button'; share.dataset.action = 'share-post'; share.dataset.id = post.id; append(share, svgIcon('send', 15), el('span', '', 'Поделиться'));
   controls.append(like, comments, share); card.append(controls, renderComments(post));
@@ -965,15 +1131,19 @@ async function copyPostLink(postId) {
     state.openPostMenuId = null; renderActivePosts(); toast('Ссылка на запись скопирована.');
   } catch { toast('Не удалось скопировать ссылку. Проверьте доступ к буферу обмена.'); }
 }
-async function openSharedPostFromHash() {
-  const match = location.hash.match(/^#post=([^&]+)$/);
-  if (!match || !state.user || !state.pages?.feed) return;
-  let postId; try { postId = decodeURIComponent(match[1]); } catch { return; }
-  switchPage('feed', false); await loadPosts(false);
+async function focusFeedPost(postId) {
+  if (!state.user || !state.pages?.feed) return;
+  setFeedFilterState('all'); switchPage('feed', false); await loadPosts(false);
   const card = [...(state.pageParts.feed.content.querySelectorAll('.post-card'))].find((item) => item.dataset.postId === postId);
   if (!card) { toast('Запись не найдена или скрыта из этой ленты.'); return; }
   card.scrollIntoView({ behavior: 'smooth', block: 'center' });
   card.classList.add('post-highlight'); setTimeout(() => card.classList.remove('post-highlight'), 2200);
+}
+async function openSharedPostFromHash() {
+  const match = location.hash.match(/^#post=([^&]+)$/);
+  if (!match || !state.user || !state.pages?.feed) return;
+  let postId; try { postId = decodeURIComponent(match[1]); } catch { return; }
+  await focusFeedPost(postId);
 }
 
 /* Chat list and end-to-end encrypted conversations */
@@ -1018,10 +1188,14 @@ function renderChatList() {
   }
   const fragment = document.createDocumentFragment();
   for (const chat of visible) {
-    const row = el('button', `chat-list-row ${state.currentPeer?.id === chat.peer.id ? 'active' : ''}`); row.type = 'button'; row.dataset.action = 'open-peer'; row.dataset.id = chat.peer.id;
-    const copy = el('span', 'chat-row-copy'); const top = el('span', 'chat-row-top'); append(top, el('strong', '', chat.peer.fullName), el('time', '', shortTime(chat.lastMessage.createdAt)));
+    const row = el('div', `chat-list-row ${state.currentPeer?.id === chat.peer.id ? 'active' : ''}`);
+    const profile = el('button', 'chat-peer-profile'); profile.type = 'button'; profile.dataset.action = 'open-user-profile'; profile.dataset.id = chat.peer.id; profile.setAttribute('aria-label', `Открыть профиль ${chat.peer.fullName}`);
+    const profileCopy = el('span', 'chat-peer-profile-copy'); append(profileCopy, el('strong', '', chat.peer.fullName), el('small', '', `@${chat.peer.username}`));
+    append(profile, avatar(chat.peer, ''), profileCopy);
+    const open = el('button', 'chat-list-open'); open.type = 'button'; open.dataset.action = 'open-peer'; open.dataset.id = chat.peer.id; open.setAttribute('aria-label', `Открыть диалог с ${chat.peer.fullName}`);
+    const top = el('span', 'chat-row-top'); top.append(el('time', '', shortTime(chat.lastMessage.createdAt)));
     const bottom = el('span', 'chat-row-bottom'); bottom.append(el('span', '', chat.preview));
-    append(copy, top, bottom); append(row, avatar(chat.peer, ''), copy); fragment.append(row);
+    append(open, top, bottom); append(row, profile, open); fragment.append(row);
   }
   container.replaceChildren(fragment);
 }
@@ -1063,9 +1237,11 @@ function buildConversation(peer, showLoading = false) {
   main.replaceChildren();
   const header = el('header', 'conversation-head');
   const back = iconButton('back-chat', 'arrowLeft', 'К диалогам', 'icon-only back-chat');
-  const identity = el('div', 'conversation-name'); append(identity, el('strong', '', peer.fullName), el('span', '', peer.online ? 'в сети' : `@${peer.username}`));
+  const identity = el('button', 'conversation-name conversation-profile'); identity.type = 'button'; identity.dataset.action = 'open-user-profile'; identity.dataset.id = peer.id; identity.setAttribute('aria-label', `Открыть профиль ${peer.fullName}`);
+  const identityCopy = el('span', 'conversation-profile-copy'); append(identityCopy, el('strong', '', peer.fullName), el('span', '', peer.online ? 'в сети' : `@${peer.username}`));
+  append(identity, avatar(peer), identityCopy);
   const lock = el('span', 'encryption-chip'); lock.append(svgIcon('lock', 12), document.createTextNode('E2EE'));
-  append(header, back, avatar(peer), identity, lock);
+  append(header, back, identity, lock);
   const messages = el('div', 'message-list'); messages.dataset.role = 'message-list'; messages.setAttribute('aria-live', 'polite');
   let composeWrap;
   let textarea = null;
@@ -1275,8 +1451,9 @@ async function loadPeople(criteria = readPeopleFilters()) {
     let users = collection.users || [];
     if (params.size) ({ users } = await api(`/api/users?${params.toString()}`));
     if (loadToken !== state.peopleLoadToken) return;
-    state.friends = collection.friends || []; state.incomingRequests = collection.incomingRequests || [];
+    state.friends = collection.friends || []; state.incomingLoadToken++; state.incomingRequests = collection.incomingRequests || [];
     state.users = users || [];
+    syncIncomingRequestBadges(); renderNotificationRequests();
     clearPageError('friends');
     state.usersQuery = queryLabel; renderFriendSections(); renderPeople();
   } catch (error) {
@@ -1318,27 +1495,58 @@ function friendCard(user, section = 'directory') {
   }
   append(card, head, status, details, actions); return card;
 }
+function syncIncomingRequestBadges() {
+  const count = state.incomingRequests.length;
+  const requestButton = state.pageParts.friends?.incomingRequestsButton;
+  const requestBadge = requestButton?.querySelector('[data-role="incoming-count"]');
+  if (requestBadge) { requestBadge.textContent = String(count); requestBadge.hidden = count === 0; }
+  requestButton?.classList.toggle('has-requests', count > 0);
+  const notificationButton = document.querySelector('[data-action="notifications"]');
+  const notificationBadge = notificationButton?.querySelector('[data-role="notifications-count"]');
+  if (notificationBadge) { notificationBadge.textContent = count > 99 ? '99+' : String(count); notificationBadge.hidden = count === 0; }
+  notificationButton?.classList.toggle('has-notifications', count > 0);
+  notificationButton?.setAttribute('aria-label', count ? `Уведомления, входящих заявок: ${count}` : 'Уведомления');
+}
+async function loadIncomingRequests() {
+  const token = ++state.incomingLoadToken;
+  const collection = await api('/api/friends');
+  if (token !== state.incomingLoadToken) return;
+  state.incomingRequests = collection.incomingRequests || [];
+  syncIncomingRequestBadges(); renderIncomingRequests(); renderNotificationRequests();
+  return state.incomingRequests;
+}
 function renderFriendSections() {
   const friends = state.pageParts.friends?.confirmedFriends;
   if (!friends) return;
   const friendsFragment = document.createDocumentFragment();
   if (state.friends.length) for (const user of state.friends) friendsFragment.append(friendCard(user, 'friend'));
-  else friendsFragment.append(el('p', 'friends-empty', 'Пока нет подтверждённых друзей.'));
+  else friendsFragment.append(emptyState('users', 'Пока нет друзей', 'Когда вы подтвердите заявку, друзья появятся в этом списке.', 'Найти людей', 'toggle-friend-finder'));
   friends.replaceChildren(friendsFragment);
-  const badge = state.pageParts.friends?.incomingRequestsButton?.querySelector('[data-role="incoming-count"]');
-  if (badge) badge.textContent = String(state.incomingRequests.length);
-  state.pageParts.friends?.incomingRequestsButton?.classList.toggle('has-requests', state.incomingRequests.length > 0);
-  renderIncomingRequests();
+  syncIncomingRequestBadges(); renderIncomingRequests(); renderNotificationRequests();
 }
 function renderIncomingRequests() {
   const list = document.querySelector('[data-role="incoming-requests-list"]');
-  if (!list) return;
-  list.replaceChildren(...(state.incomingRequests.length
+  if (list) list.replaceChildren(...(state.incomingRequests.length
     ? state.incomingRequests.map((user) => friendCard(user, 'incoming'))
     : [emptyState('users', 'Заявок пока нет', 'Когда кто-нибудь отправит вам заявку, она появится здесь.')]));
+  const count = state.incomingRequests.length;
+  const subtitle = document.querySelector('.modal-root .modal > p');
+  if (state.modal?.type === 'incoming-requests' && subtitle) subtitle.textContent = `${count} ${count === 1 ? 'заявка' : count < 5 ? 'заявки' : 'заявок'} в друзья.`;
 }
-function openIncomingRequestsModal() {
-  const { body } = createModal('Входящие заявки', `${state.incomingRequests.length} ${state.incomingRequests.length === 1 ? 'заявка' : 'заявок'} в друзья.`);
+function renderNotificationRequests() {
+  const list = document.querySelector('[data-role="notification-requests"]'); if (!list) return;
+  list.replaceChildren(...(state.incomingRequests.length
+    ? state.incomingRequests.map((user) => friendCard(user, 'incoming'))
+    : [emptyState('bell', 'Пока тихо', 'Новых уведомлений пока нет.', '', '')]));
+  const subtitle = document.querySelector('.modal-root .modal > p');
+  if (state.modal?.type === 'notifications' && subtitle) subtitle.textContent = state.incomingRequests.length
+    ? `${state.incomingRequests.length} входящих заявок в друзья.`
+    : 'Новых уведомлений пока нет. Когда появится активность, вы увидите её здесь.';
+}
+async function openIncomingRequestsModal() {
+  try { await loadIncomingRequests(); } catch (error) { toast(error.message || 'Не удалось загрузить заявки.'); }
+  const count = state.incomingRequests.length;
+  const { body } = createModal('Входящие заявки', `${count} ${count === 1 ? 'заявка' : count < 5 ? 'заявки' : 'заявок'} в друзья.`);
   const list = el('div', 'incoming-request-list'); list.dataset.role = 'incoming-requests-list'; body.append(list); state.modal.type = 'incoming-requests'; renderIncomingRequests();
 }
 function renderPeople() {
@@ -1367,22 +1575,79 @@ function buildMusicPage(base) {
   append(layout, list, aside); base.content.append(layout); base.trackList = list;
 }
 async function loadTracks() {
-  const { tracks } = await api('/api/tracks'); clearPageError('music'); state.tracks = tracks || []; renderTracks();
+  const { tracks } = await api('/api/tracks'); clearPageError('music'); state.tracks = tracks || [];
+  const refreshed = state.tracks.find((track) => track.id === state.playingTrack?.id);
+  if (refreshed) { state.playingTrack = { ...state.playingTrack, ...refreshed }; updatePlayerDock(state.playingTrack); }
+  renderTracks();
+}
+function trackById(trackId) {
+  return state.tracks.find((track) => track.id === trackId) || state.profileTracks.find((track) => track.id === trackId) || null;
+}
+function updatePlayerDock(track = state.playingTrack) {
+  if (!track) return;
+  const dock = document.querySelector('.player-dock'); if (!dock) return;
+  dock.hidden = false;
+  const copy = dock.querySelector('[data-role="dock-copy"]');
+  copy?.replaceChildren(el('strong', '', track.title), el('span', '', track.artist || track.ownerName || ''));
+  const favorite = dock.querySelector('[data-role="player-favorite"]');
+  if (favorite) {
+    favorite.dataset.id = track.id; favorite.classList.toggle('active', Boolean(track.favorite)); favorite.setAttribute('aria-pressed', String(Boolean(track.favorite)));
+    const label = track.favorite ? 'Убрать из избранного' : 'В избранное'; favorite.setAttribute('aria-label', label); favorite.title = label;
+  }
+}
+function syncTrackPlaybackControls() {
+  for (const button of document.querySelectorAll('[data-action="play-track"],[data-action="play-profile-track"]')) {
+    const track = trackById(button.dataset.id) || (state.playingTrack?.id === button.dataset.id ? state.playingTrack : null);
+    const playing = state.playingTrack?.id === button.dataset.id && state.audio && !state.audio.paused;
+    const profileButton = button.dataset.action === 'play-profile-track';
+    const label = profileButton
+      ? `${playing ? 'Пауза' : 'Воспроизвести'}${track?.title ? `: ${track.title}` : ''}`
+      : (playing ? 'Пауза' : 'Играть');
+    button.replaceChildren(svgIcon(playing ? 'pause' : 'play', profileButton ? 18 : 16));
+    if (!profileButton) button.append(el('span', '', label));
+    button.setAttribute('aria-label', label); button.title = label;
+  }
+}
+function syncTrackFavoriteControls(trackId) {
+  const track = trackById(trackId) || (state.playingTrack?.id === trackId ? state.playingTrack : null);
+  if (!track) return;
+  const label = track.favorite ? 'Убрать из избранного' : 'В избранное';
+  for (const button of document.querySelectorAll('[data-action="favorite-track"]')) {
+    if (button.dataset.id !== trackId) continue;
+    button.classList.toggle('active', Boolean(track.favorite)); button.setAttribute('aria-pressed', String(Boolean(track.favorite)));
+    button.setAttribute('aria-label', label); button.title = label;
+  }
+}
+async function toggleTrackFavorite(trackId) {
+  const result = await api(`/api/tracks/${encodeURIComponent(trackId)}/favorite`, { method: 'POST', body: {} });
+  for (const track of [...state.tracks, ...state.profileTracks]) if (track.id === trackId) track.favorite = Boolean(result.favorite);
+  if (state.playingTrack?.id === trackId) state.playingTrack.favorite = Boolean(result.favorite);
+  syncTrackFavoriteControls(trackId); updatePlayerDock(state.playingTrack?.id === trackId ? state.playingTrack : undefined);
 }
 function renderTracks() {
   const list = state.pageParts.music?.trackList; if (!list) return;
-  if (!state.tracks.length) { list.replaceChildren(emptyState('music', 'В музыке пока пусто', 'Загрузите первый аудиофайл — он появится в вашей библиотеке.', 'Загрузить трек', 'choose-track')); return; }
-  const rows = state.tracks.map((track) => {
-    const row = el('article', 'glass-card track-row'); const cover = el('span', `avatar ${colorClass({ id: track.id })}`); cover.append(svgIcon('music', 18));
+  const query = searchValue().toLocaleLowerCase('ru-RU');
+  const tracks = state.tracks.filter((track) => !query || `${track.title} ${track.artist || ''} ${track.ownerName || ''}`.toLocaleLowerCase('ru-RU').includes(query));
+  if (!tracks.length) {
+    list.replaceChildren(state.tracks.length
+      ? emptyState('search', 'Треки не найдены', 'Измените запрос или очистите поиск.', 'Очистить поиск', 'clear-global-search')
+      : emptyState('music', 'В музыке пока пусто', 'Загрузите первый аудиофайл — он появится в вашей библиотеке.', 'Загрузить трек', 'choose-track'));
+    return;
+  }
+  const rows = tracks.map((track) => {
+    const row = el('article', 'glass-card track-row'); row.dataset.trackId = track.id;
+    const cover = el('span', `avatar ${colorClass({ id: track.id })}`); cover.append(svgIcon('music', 18));
     const copy = el('div', 'track-row-copy'); append(copy, el('strong', '', track.title), el('span', '', `${track.artist || track.ownerName} · ${track.ownerName}`));
-    const play = actionButton(state.playingTrack?.id === track.id ? 'Пауза' : 'Играть', 'play-track', state.playingTrack?.id === track.id ? 'pause' : 'play', 'secondary-button'); play.dataset.id = track.id;
-    const favorite = iconButton('favorite-track', 'heart', track.favorite ? 'Убрать из избранного' : 'В избранное'); favorite.dataset.id = track.id; favorite.classList.toggle('active', track.favorite);
+    const playing = state.playingTrack?.id === track.id && state.audio && !state.audio.paused;
+    const play = actionButton(playing ? 'Пауза' : 'Играть', 'play-track', playing ? 'pause' : 'play', 'secondary-button'); play.dataset.id = track.id;
+    const label = track.favorite ? 'Убрать из избранного' : 'В избранное';
+    const favorite = iconButton('favorite-track', 'pulse', label, 'icon-only favorite-track'); favorite.dataset.id = track.id; favorite.classList.toggle('active', Boolean(track.favorite)); favorite.setAttribute('aria-pressed', String(Boolean(track.favorite)));
     append(row, cover, copy, play, favorite); return row;
   }); list.replaceChildren(...rows);
 }
 function openTrackModal() {
   if (!state.trackDraft) return;
-  const { body, form } = createModal('Добавить аудио', 'Укажите название и исполнителя.'); form.dataset.form = 'create-track'; state.modal.type = 'create-track';
+  const { body, form } = createModal('Добавить аудио', 'Укажите название и исполнителя. Трек сохранится в библиотеке — запись в ленте не создаётся.'); form.dataset.form = 'create-track'; state.modal.type = 'create-track';
   const defaultTitle = state.trackDraft.name.replace(/\.[^.]+$/, '').slice(0, 120);
   const title = textInput('title', 'Название трека', 'text', defaultTitle); title.required = true; title.maxLength = 120;
   const artist = textInput('artist', 'Имя исполнителя', 'text', state.user.fullName); artist.required = true; artist.maxLength = 120;
@@ -1404,17 +1669,16 @@ async function createTrack(form) {
 function playTrack(track) {
   if (!track) return;
   const audio = state.audio; if (!audio) return;
-  const dock = document.querySelector('.player-dock'); if (dock) dock.hidden = false;
-  if (state.playingTrack?.id === track.id && audio.src) {
-    state.playingTrack = track;
+  const selected = { ...track, ...(trackById(track.id) || {}) };
+  if (state.playingTrack?.id === selected.id && audio.src) {
+    state.playingTrack = { ...state.playingTrack, ...selected };
     if (audio.ended) audio.currentTime = 0;
     if (audio.paused) audio.play().catch(() => toast('Браузер не смог продолжить воспроизведение.'));
-    renderTracks(); return;
+    updatePlayerDock(state.playingTrack); syncTrackPlaybackControls(); return;
   }
-  state.playingTrack = track;
-  audio.src = safeMedia(track.mediaUrl); audio.load(); audio.play().catch(() => toast('Браузер не смог воспроизвести этот файл.'));
-  const copy = dock?.querySelector('[data-role="dock-copy"]'); copy?.replaceChildren(el('strong', '', track.title), el('span', '', track.artist || track.ownerName));
-  renderTracks();
+  state.playingTrack = selected;
+  audio.src = safeMedia(selected.mediaUrl); audio.load(); audio.play().catch(() => toast('Браузер не смог воспроизвести этот файл.'));
+  updatePlayerDock(selected); syncTrackPlaybackControls();
 }
 function closePlayer() {
   const audio = state.audio; if (!audio) return;
@@ -1442,9 +1706,16 @@ function buildClipsPage(base) {
 async function loadClips() { const { clips } = await api('/api/clips'); clearPageError('clips'); state.clips = clips || []; renderClips(); }
 function renderClips() {
   const container = state.pageParts.clips?.clipList; if (!container) return;
-  if (!state.clips.length) { container.replaceChildren(emptyState('video', 'Клипов пока нет', 'Загрузите короткое видео — оно появится здесь для вас и других пользователей.', 'Загрузить клип', 'choose-clip')); return; }
+  const query = searchValue().toLocaleLowerCase('ru-RU');
+  const clips = state.clips.filter((clip) => !query || `${clip.caption || ''} ${clip.author.fullName} @${clip.author.username}`.toLocaleLowerCase('ru-RU').includes(query));
+  if (!clips.length) {
+    container.replaceChildren(state.clips.length
+      ? emptyState('search', 'Клипы не найдены', 'Измените запрос или очистите поиск.', 'Очистить поиск', 'clear-global-search')
+      : emptyState('video', 'Клипов пока нет', 'Загрузите короткое видео — оно появится здесь для вас и других пользователей.', 'Загрузить клип', 'choose-clip'));
+    return;
+  }
   const existing = new Map([...container.querySelectorAll('.clip-card[data-clip-id]')].map((card) => [card.dataset.clipId, card]));
-  state.clips.forEach((clip, index) => {
+  clips.forEach((clip, index) => {
     const card = existing.get(clip.id) || createClipCard(clip); existing.delete(clip.id); updateClipCard(card, clip);
     const atIndex = container.children[index]; if (atIndex !== card) container.insertBefore(card, atIndex || null);
   });
@@ -1455,7 +1726,7 @@ function createClipCard(clip) {
   const card = el('article', 'glass-card clip-card'); card.dataset.clipId = clip.id;
   const frame = el('div', 'clip-video-frame'); const video = el('video'); video.controls = true; video.preload = 'metadata'; video.playsInline = true; video.dataset.role = 'clip-video'; frame.append(video);
   const meta = el('div', 'clip-meta'); const author = el('strong'); author.dataset.role = 'clip-author'; const caption = el('p'); caption.dataset.role = 'clip-caption'; append(meta, author, caption);
-  const controls = el('div', 'post-controls'); const like = el('button', 'post-like'); like.type = 'button'; like.dataset.action = 'like-clip'; like.append(svgIcon('heart', 16), el('span', '', '0'));
+  const controls = el('div', 'post-controls'); const like = el('button', 'post-like'); like.type = 'button'; like.dataset.action = 'like-clip'; like.append(svgIcon('pulse', 16), el('span', '', '0'));
   const comments = el('button'); comments.type = 'button'; comments.dataset.action = 'focus-clip-comment'; comments.append(svgIcon('comment', 16), el('span', '', 'Комментарии · 0'));
   controls.append(like, comments); const commentList = el('div', 'comment-list clip-comments'); commentList.dataset.role = 'clip-comments';
   const items = el('div', 'clip-comment-items'); items.dataset.role = 'clip-comment-items'; commentList.append(items);
@@ -1470,7 +1741,7 @@ function updateClipCard(card, clip) {
   if (video) video.setAttribute('aria-label', clip.caption || 'Клип');
   card.querySelector('[data-role="clip-author"]').textContent = clip.author.fullName;
   card.querySelector('[data-role="clip-caption"]').textContent = clip.caption || 'Без описания';
-  const like = card.querySelector('[data-action="like-clip"]'); like.dataset.id = clip.id; like.classList.toggle('liked', Boolean(clip.liked)); like.querySelector('span').textContent = String(clip.likes || 0);
+  const like = card.querySelector('[data-action="like-clip"]'); like.dataset.id = clip.id; like.classList.toggle('liked', Boolean(clip.liked)); like.setAttribute('aria-pressed', String(Boolean(clip.liked))); like.querySelector('span').textContent = String(clip.likes || 0);
   const comments = card.querySelector('[data-action="focus-clip-comment"]'); comments.dataset.id = clip.id; comments.querySelector('span').textContent = `Комментарии · ${(clip.comments || []).length}`;
   const items = card.querySelector('[data-role="clip-comment-items"]'); const existing = new Set([...items.querySelectorAll('[data-comment-id]')].map((row) => row.dataset.commentId));
   for (const comment of clip.comments || []) if (!existing.has(comment.id)) items.append(createClipCommentRow(comment));
@@ -1481,7 +1752,7 @@ function createClipCommentRow(comment) {
   const copy = el('span'); copy.append(el('strong', '', comment.author.fullName), document.createTextNode(comment.content)); row.append(copy); return row;
 }
 function openClipModal() {
-  const { body, form } = createModal('Новый клип', 'Видео проверяется по сигнатуре и сохраняется как файл, не в localStorage.'); form.dataset.form = 'create-clip'; state.modal.type = 'create-clip';
+  const { body, form } = createModal('Новый клип', 'Клип появится в разделе «Клипы». Автоматическая запись в ленте не создаётся.'); form.dataset.form = 'create-clip'; state.modal.type = 'create-clip';
   const caption = el('textarea'); caption.name = 'caption'; caption.maxLength = 500; caption.placeholder = 'Добавьте короткое описание…';
   const preview = el('video', 'clip-preview'); preview.controls = true; preview.src = state.clipDraft?.url || ''; preview.hidden = !state.clipDraft;
   const error = el('div', 'inline-error'); form.append(formField('Подпись', caption), preview, error);
@@ -1571,9 +1842,13 @@ function renderProfile() {
 function renderProfileTracks(tracks) {
   const section = el('section', 'glass-card profile-media-panel'); const heading = el('h2', '', 'Музыка'); section.append(heading);
   for (const track of tracks) {
-    const row = el('div', 'profile-track-row'); const copy = el('span'); append(copy, el('strong', '', track.title), el('small', '', track.artist || track.ownerName || ''));
-    const play = iconButton('play-profile-track', 'play', `Воспроизвести ${track.title}`, 'icon-only'); play.dataset.id = track.id;
-    append(row, svgIcon('music', 16), copy, play); section.append(row);
+    const row = el('div', 'profile-track-row'); row.dataset.trackId = track.id;
+    const copy = el('span', 'profile-track-copy'); append(copy, el('strong', '', track.title), el('small', '', track.artist || track.ownerName || ''));
+    const playing = state.playingTrack?.id === track.id && state.audio && !state.audio.paused;
+    const play = iconButton('play-profile-track', playing ? 'pause' : 'play', `${playing ? 'Пауза' : 'Воспроизвести'}: ${track.title}`, 'icon-only'); play.dataset.id = track.id;
+    const label = track.favorite ? 'Убрать из избранного' : 'В избранное';
+    const favorite = iconButton('favorite-track', 'pulse', label, 'icon-only favorite-track'); favorite.dataset.id = track.id; favorite.classList.toggle('active', Boolean(track.favorite)); favorite.setAttribute('aria-pressed', String(Boolean(track.favorite)));
+    append(row, svgIcon('music', 16), copy, play, favorite); section.append(row);
   }
   return section;
 }
@@ -1581,8 +1856,13 @@ function renderProfileClips(clips) {
   const section = el('section', 'glass-card profile-media-panel'); section.append(el('h2', '', 'Клипы'));
   const grid = el('div', 'profile-clips-grid');
   for (const clip of clips) {
-    const item = el('article', 'profile-clip-item'); const video = el('video'); video.controls = true; video.playsInline = true; video.preload = 'metadata'; video.src = safeMedia(clip.mediaUrl);
-    append(item, video, el('p', '', clip.caption || 'Без описания')); grid.append(item);
+    const item = el('article', 'profile-clip-item'); item.dataset.clipId = clip.id;
+    const video = el('video'); video.controls = true; video.playsInline = true; video.preload = 'metadata'; video.src = safeMedia(clip.mediaUrl);
+    const caption = el('p', '', clip.caption || 'Без описания');
+    const like = el('button', `post-like profile-clip-like ${clip.liked ? 'liked' : ''}`); like.type = 'button'; like.dataset.action = 'like-clip'; like.dataset.id = clip.id; like.setAttribute('aria-pressed', String(Boolean(clip.liked)));
+    append(like, svgIcon('pulse', 16), el('span', '', String(clip.likes || 0)));
+    const controls = el('div', 'post-controls profile-clip-controls'); controls.append(like);
+    append(item, video, caption, controls); grid.append(item);
   }
   section.append(grid); return section;
 }
@@ -1620,7 +1900,7 @@ function openEditProfileModal() {
   const school = textInput('school', 'Школа или сокращение', 'text', profile.school || ''); school.maxLength = 160; school.dataset.autocomplete = 'school';
   const education = textInput('education', 'Вуз, колледж или филиал', 'text', profile.education || ''); education.maxLength = 160; education.dataset.autocomplete = 'education';
   const work = textInput('work', 'Место работы или должность', 'text', profile.work || ''); work.maxLength = 160;
-  const interests = textInput('interests', 'Например, музыка, бег, путешествия', 'text', profile.interests || ''); interests.maxLength = 240;
+  const interests = textInput('interests', 'Интересы', 'text', profile.interests || ''); interests.maxLength = 240;
   const status = textInput('status', 'Короткая строка о настроении', 'text', profile.status || ''); status.maxLength = 160;
   const bio = el('textarea'); bio.name = 'bio'; bio.maxLength = 600; bio.rows = 4; bio.placeholder = 'Расскажите о себе…'; bio.value = profile.bio || '';
   append(grid,
@@ -1787,13 +2067,17 @@ async function deleteAccount(form) {
   const data = new FormData(form); await api('/api/account', { method: 'DELETE', body: { confirm: data.get('confirm'), password: data.get('password') } });
   const userId = state.user.id;
   try { await removePrivateKey(userId); } catch { /* Continue account cleanup. */ }
+  clearInterval(state.friendPollTimer); state.friendPollTimer = null;
+  clearTimeout(state.globalSearchTimer); clearTimeout(state.peopleSearchTimer);
+  state.globalSearchTimer = null; state.peopleSearchTimer = null; state.globalSearchToken++; state.incomingLoadToken++;
+  state.globalSearchResults = null; state.globalSearchQuery = ''; state.globalSearchLoadingQuery = '';
   state.socket?.disconnect(); state.socket = null; state.audio?.pause(); state.audio = null;
   state.notificationAudioContext?.close().catch(() => {}); state.notificationAudioContext = null;
   if (state.recording) { state.recording.stream.getTracks().forEach((track) => track.stop()); state.recording = null; }
   closeModal(); disposePostDrafts();
   for (const draft of [state.trackDraft, state.clipDraft, state.profileAvatarDraft]) disposeDraft(draft);
   revokeUrls();
-  Object.assign(state, { user: null, privateKey: null, keyBackup: null, currentUserProfile: null, viewingProfileId: null, viewedProfile: null, settings: null, blockedUsers: [], sessions: [], postDraft: null, postDrafts: { photos: [], music: null, video: null, file: null }, trackDraft: null, clipDraft: null, profileAvatarDraft: null, posts: [], profilePosts: [], profileTracks: [], profileClips: [], tracks: [], clips: [] });
+  Object.assign(state, { user: null, privateKey: null, keyBackup: null, currentPeer: null, currentUserProfile: null, viewingProfileId: null, viewedProfile: null, chatSearch: '', globalSearchResults: null, globalSearchQuery: '', globalSearchLoadingQuery: '', settings: null, blockedUsers: [], sessions: [], postDraft: null, postDrafts: { photos: [], music: null, video: null, file: null }, trackDraft: null, clipDraft: null, profileAvatarDraft: null, posts: [], profilePosts: [], profileTracks: [], profileClips: [], tracks: [], clips: [] });
   applyUserSettings(null); document.querySelector('.modal-root')?.replaceChildren(); showAuth({ mode: 'login', hasAccounts: true });
 }
 
@@ -1867,13 +2151,13 @@ function revokeUrls() { for (const url of state.objectUrls) URL.revokeObjectURL(
 root.addEventListener('click', async (event) => {
   const isSmallScreen = Boolean(window.matchMedia?.('(max-width:760px)').matches);
   const searchLabel = event.target.closest('.global-search');
-  if (isSmallScreen && searchLabel) {
+  if (isSmallScreen && searchLabel && !event.target.closest('[data-action]')) {
     searchLabel.classList.add('search-open');
-    searchLabel.querySelector('input')?.focus();
+    searchLabel.querySelector('[data-role="global-search"]')?.focus();
     return;
   }
-  if (isSmallScreen) document.querySelector('.global-search.search-open')?.classList.remove('search-open');
   const target = event.target.closest('[data-action]');
+  if (target?.closest('.global-search-dropdown')) closeGlobalSearch();
   if (!target) {
     if (state.openPostMenuId && !event.target.closest('.post-actions-menu')) { state.openPostMenuId = null; renderActivePosts(); }
     return;
@@ -1902,7 +2186,10 @@ root.addEventListener('click', async (event) => {
       await api(`/api/blocks/${encodeURIComponent(target.dataset.id)}`, { method: 'POST', body: {} });
       state.viewingProfileId = null; state.viewedProfile = null; switchPage('friends'); await loadPeople(readPeopleFilters()); toast('Пользователь заблокирован.');
     }
-    else if (action === 'view-incoming-requests') openIncomingRequestsModal();
+    else if (action === 'view-incoming-requests') await openIncomingRequestsModal();
+    else if (action === 'clear-global-search') await clearGlobalSearch();
+    else if (action === 'open-global-search-category') await openGlobalSearchCategory(target.dataset.kind);
+    else if (action === 'open-global-search-result') await openGlobalSearchResult(target.dataset.kind, target.dataset.id);
     else if (action === 'reactivate-account') {
       await api('/api/account/reactivate', { method: 'POST', body: {} }); state.user = (await api('/api/session')).user; await mountApplication(); toast('Аккаунт восстановлен.');
     }
@@ -1926,9 +2213,7 @@ root.addEventListener('click', async (event) => {
     else if (action === 'confirm-delete-account') openAccountConfirmation('delete');
     else if (action === 'close-player') closePlayer();
     else if (action === 'set-feed-filter') {
-      state.feedFilter = ['friends', 'recommendations', 'all'].includes(target.dataset.filter) ? target.dataset.filter : 'all';
-      document.querySelectorAll('.feed-filter').forEach((button) => { const active = button.dataset.filter === state.feedFilter; button.classList.toggle('active', active); button.setAttribute('aria-pressed', String(active)); });
-      await loadPosts(false);
+      setFeedFilterState(target.dataset.filter); await loadPosts(false);
     }
     else if (action === 'new-post') openPostModal();
     else if (action === 'choose-post-image') document.querySelector('[data-role="post-photos"]')?.click();
@@ -1983,8 +2268,7 @@ root.addEventListener('click', async (event) => {
     }
     else if (action === 'clear-friends-search') {
       document.querySelectorAll('[data-role="friends-filter"]').forEach((input) => { input.value = ''; });
-      const globalSearch = document.querySelector('[data-role="global-search"]'); if (globalSearch) globalSearch.value = '';
-      await loadPeople(readPeopleFilters());
+      await clearGlobalSearch();
     }
     else if (action === 'choose-avatar') document.querySelector('[data-role="avatar-file"]')?.click();
     else if (action === 'choose-message-image') document.querySelector('[data-role="message-image-file"]')?.click();
@@ -1999,7 +2283,7 @@ root.addEventListener('click', async (event) => {
       if (track) { if (state.playingTrack?.id === track.id && state.audio && !state.audio.paused) state.audio.pause(); else playTrack(track); }
     }
     else if (action === 'toggle-play') togglePlayer();
-    else if (action === 'favorite-track') { await api(`/api/tracks/${encodeURIComponent(target.dataset.id)}/favorite`, { method: 'POST', body: {} }); await loadTracks(); }
+    else if (action === 'favorite-track') await toggleTrackFavorite(target.dataset.id);
     else if (action === 'choose-clip') document.querySelector('[data-role="clip-file"]')?.click();
     else if (action === 'like-clip') await toggleClipLike(target.dataset.id);
     else if (action === 'focus-clip-comment') target.closest('.clip-card')?.querySelector('.clip-comments input')?.focus();
@@ -2009,7 +2293,7 @@ root.addEventListener('click', async (event) => {
       (document.querySelector('.modal [data-role="profile-edit-avatar-file"]') || document.querySelector('[data-role="profile-avatar-file"]'))?.click();
     }
     else if (action === 'logout') await logout();
-    else if (action === 'notifications') openNotificationModal();
+    else if (action === 'notifications') await openNotificationModal();
     else if (action === 'close-modal') closeModal();
     else if (action === 'backdrop-close' && event.target === target) closeModal();
     else if (action === 'back-chat') { releaseMessageUrls(); state.pageParts.chats.chatLayout.classList.remove('conversation-open'); state.currentPeer = null; state.activeMessages = []; state.pageParts.chats.chatMain.replaceChildren(emptyState('message', 'Выберите диалог', 'Или найдите человека в разделе «Друзья».', 'Найти людей', 'navigate-friends')); renderChatList(); }
@@ -2040,16 +2324,29 @@ root.addEventListener('submit', async (event) => {
   } catch (error) { updateError(form, error.message || 'Не удалось сохранить данные.'); }
 });
 
+root.addEventListener('focusin', (event) => {
+  if (!event.target.matches('[data-role="global-search"]')) return;
+  const query = event.target.value.trim();
+  if (!query) return;
+  if (state.globalSearchQuery === query && state.globalSearchResults) renderGlobalSearchResults(state.globalSearchResults, query);
+  else void requestGlobalSearch(query);
+});
+document.addEventListener('pointerdown', (event) => {
+  const wrapper = document.querySelector('.global-search');
+  if (wrapper && !wrapper.contains(event.target)) closeGlobalSearch();
+});
 root.addEventListener('input', (event) => {
   const target = event.target;
   if (target.matches('[data-role="password-strength"]')) updatePasswordMeter(target);
   if (target.matches('[data-role="global-search"]')) {
-    clearTimeout(state.searchTimer);
-    state.searchTimer = setTimeout(() => applyGlobalSearch(target.value), 220);
+    const query = target.value;
+    clearTimeout(state.globalSearchTimer); state.globalSearchTimer = null;
+    if (!query.trim()) { void applyGlobalSearch(''); void requestGlobalSearch(''); }
+    else state.globalSearchTimer = setTimeout(() => { state.globalSearchTimer = null; void applyGlobalSearch(query); void requestGlobalSearch(query); }, 220);
   }
   if (target.matches('[data-role="friends-filter"]') && target.tagName !== 'SELECT') {
-    clearTimeout(state.searchTimer);
-    state.searchTimer = setTimeout(() => loadPeople(readPeopleFilters()).catch((error) => showPageError('friends', error.message)), 220);
+    clearTimeout(state.peopleSearchTimer);
+    state.peopleSearchTimer = setTimeout(() => { state.peopleSearchTimer = null; void loadPeople(readPeopleFilters()).catch((error) => showPageError('friends', error.message)); }, 220);
   }
   if (target.matches('[data-role="chat-search"]')) { state.chatSearch = target.value; renderChatList(); }
   if (target.matches('[data-role="message-input"]') && state.socket && state.currentPeer) {
@@ -2061,7 +2358,7 @@ root.addEventListener('input', (event) => {
 root.addEventListener('change', async (event) => {
   const input = event.target;
   if (input.matches('[data-role="friends-filter"]') && input.tagName === 'SELECT') {
-    clearTimeout(state.searchTimer);
+    clearTimeout(state.peopleSearchTimer); state.peopleSearchTimer = null;
     void loadPeople(readPeopleFilters()).catch((error) => showPageError('friends', error.message));
     return;
   }
@@ -2117,10 +2414,38 @@ root.addEventListener('change', async (event) => {
 async function applyGlobalSearch(query) {
   const page = state.activePage;
   if (page === 'friends') { await loadPeople(query.trim()).catch((error) => showPageError('friends', error.message)); return; }
-  if (page === 'chats') { state.chatSearch = query.trim(); renderChatList(); return; }
+  if (page === 'chats') {
+    state.chatSearch = query.trim();
+    const chatSearch = document.querySelector('[data-role="chat-search"]');
+    if (chatSearch) chatSearch.value = state.chatSearch;
+    renderChatList(); return;
+  }
   if (page === 'feed' || page === 'profile') renderActivePosts();
   if (page === 'music') renderTracks();
   if (page === 'clips') renderClips();
+}
+async function openGlobalSearchCategory(kind) {
+  const category = SEARCH_CATEGORIES.find((item) => item.key === kind); if (!category) return;
+  closeGlobalSearch();
+  if (kind === 'posts') setFeedFilterState('all');
+  switchPage(category.page, false); await refreshPage(category.page);
+}
+function highlightSearchResult(element) {
+  if (!element) { toast('Результат больше недоступен или скрыт настройками приватности.'); return; }
+  element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  element.classList.add('search-result-highlight'); setTimeout(() => element.classList.remove('search-result-highlight'), 2200);
+}
+async function openGlobalSearchResult(kind, id) {
+  closeGlobalSearch();
+  if (kind === 'posts') { await focusFeedPost(id); return; }
+  if (kind === 'music') {
+    switchPage('music', false); await refreshPage('music');
+    highlightSearchResult([...document.querySelectorAll('.track-row[data-track-id]')].find((row) => row.dataset.trackId === id)); return;
+  }
+  if (kind === 'clips') {
+    switchPage('clips', false); await refreshPage('clips');
+    highlightSearchResult([...document.querySelectorAll('.clip-card[data-clip-id]')].find((card) => card.dataset.clipId === id));
+  }
 }
 
 async function submitMessageForm(form) {
@@ -2146,8 +2471,12 @@ async function submitClipComment(form) {
 }
 async function toggleClipLike(clipId) {
   const result = await api(`/api/clips/${encodeURIComponent(clipId)}/like`, { method: 'POST', body: {} });
-  const clip = state.clips.find((item) => item.id === clipId);
-  if (clip) { clip.liked = result.liked; clip.likes = result.likes; renderClips(); }
+  for (const clip of [...state.clips, ...state.profileClips]) if (clip.id === clipId) { clip.liked = result.liked; clip.likes = result.likes; }
+  for (const button of document.querySelectorAll('[data-action="like-clip"]')) {
+    if (button.dataset.id !== clipId) continue;
+    button.classList.toggle('liked', Boolean(result.liked)); button.setAttribute('aria-pressed', String(Boolean(result.liked)));
+    const count = button.querySelector('span'); if (count) count.textContent = String(result.likes);
+  }
 }
 async function submitPollVote(form) {
   const optionIndexes = [...form.querySelectorAll('input[name="optionIndexes"]:checked')].map((input) => Number(input.value));
@@ -2157,9 +2486,13 @@ async function submitPollVote(form) {
   if (post) { post.poll = poll; renderActivePosts(); }
 }
 async function togglePostLike(postId) {
-  await api(`/api/posts/${encodeURIComponent(postId)}/like`, { method: 'POST', body: {} });
-  if (state.activePage === 'profile' && state.viewingProfileId) await loadProfile();
-  else await loadPosts(state.activePage === 'profile');
+  const result = await api(`/api/posts/${encodeURIComponent(postId)}/like`, { method: 'POST', body: {} });
+  for (const post of [...state.posts, ...state.profilePosts]) if (post.id === postId) { post.liked = result.liked; post.likes = result.likes; }
+  for (const button of document.querySelectorAll('[data-action="like-post"]')) {
+    if (button.dataset.id !== postId) continue;
+    button.classList.toggle('liked', Boolean(result.liked)); button.setAttribute('aria-pressed', String(Boolean(result.liked)));
+    const count = button.querySelector('span'); if (count) count.textContent = String(result.likes);
+  }
 }
 async function toggleRecording() {
   if (state.recording) { state.recording.recorder.stop(); return; }
@@ -2188,15 +2521,17 @@ function connectRealtime() {
     for (const chat of state.chatList) if (chat.peer.id === userId) chat.peer.online = online;
     for (const user of [...state.users, ...state.friends, ...state.incomingRequests]) if (user.id === userId) user.online = online;
     renderChatList(); if (state.activePage === 'friends') { renderFriendSections(); renderPeople(); }
-    if (state.currentPeer?.id === userId) { const status = document.querySelector('.conversation-name span'); if (status) status.textContent = online ? 'в сети' : `@${state.currentPeer.username}`; }
+    if (state.currentPeer?.id === userId) { const status = document.querySelector('.conversation-profile-copy > span'); if (status) status.textContent = online ? 'в сети' : `@${state.currentPeer.username}`; }
   });
   socket.on('message:new', (row) => { void receiveSocketMessage(row).catch((error) => console.warn('Не удалось обновить переписку:', error)); });
   socket.on('friend-request:new', ({ user } = {}) => {
-    if (state.activePage === 'friends') void loadPeople(readPeopleFilters()).catch((error) => showPageError('friends', error.message));
+    if (state.activePage === 'friends') void loadPeople(searchValue() || readPeopleFilters()).catch((error) => showPageError('friends', error.message));
+    else void loadIncomingRequests().catch(() => {});
     notifyUser('notifyFriendRequests', 'Новая заявка в друзья', user?.fullName || 'Пользователь');
   });
   socket.on('friendship:update', () => {
-    if (state.activePage === 'friends') void loadPeople(readPeopleFilters()).catch((error) => showPageError('friends', error.message));
+    if (state.activePage === 'friends') void loadPeople(searchValue() || readPeopleFilters()).catch((error) => showPageError('friends', error.message));
+    else void loadIncomingRequests().catch(() => {});
     if (state.activePage === 'profile' && state.viewingProfileId) void loadProfile().catch((error) => showPageError('profile', error.message));
   });
   socket.on('chat:typing', ({ userId, typing }) => {
@@ -2210,19 +2545,24 @@ function buildPlayerDock() {
 function setupAudioDock(dock) {
   const copy = el('div', 'player-dock-copy'); copy.dataset.role = 'dock-copy';
   const audio = el('audio'); audio.controls = true; audio.preload = 'metadata'; audio.dataset.role = 'player-audio'; state.audio = audio;
+  const favorite = iconButton('favorite-track', 'pulse', 'В избранное', 'icon-only favorite-track'); favorite.dataset.role = 'player-favorite';
   const toggle = iconButton('toggle-play', 'play', 'Воспроизвести');
   const close = iconButton('close-player', 'close', 'Закрыть плеер');
   audio.addEventListener('ended', playNextTrack);
-  audio.addEventListener('play', () => { toggle.replaceChildren(svgIcon('pause', 18)); toggle.setAttribute('aria-label', 'Пауза'); });
-  audio.addEventListener('pause', () => { toggle.replaceChildren(svgIcon('play', 18)); toggle.setAttribute('aria-label', 'Воспроизвести'); });
+  audio.addEventListener('play', () => { toggle.replaceChildren(svgIcon('pause', 18)); toggle.setAttribute('aria-label', 'Пауза'); syncTrackPlaybackControls(); });
+  audio.addEventListener('pause', () => { toggle.replaceChildren(svgIcon('play', 18)); toggle.setAttribute('aria-label', 'Воспроизвести'); syncTrackPlaybackControls(); });
   audio.addEventListener('error', () => { if (state.playingTrack) toast('Аудиофайл недоступен.'); });
-  append(dock, avatar(state.user, 'small'), copy, audio, toggle, close);
+  append(dock, copy, audio, favorite, toggle, close);
 }
 
 /* Clips, media and account cleanup */
 async function logout() {
   try { await api('/api/auth/logout', { method: 'POST', body: {} }); }
   catch (error) { toast(error.message); return; }
+  clearInterval(state.friendPollTimer); state.friendPollTimer = null;
+  clearTimeout(state.globalSearchTimer); clearTimeout(state.peopleSearchTimer);
+  state.globalSearchTimer = null; state.peopleSearchTimer = null; state.globalSearchToken++; state.incomingLoadToken++;
+  state.globalSearchResults = null; state.globalSearchQuery = ''; state.globalSearchLoadingQuery = '';
   state.socket?.disconnect(); state.socket = null; state.audio?.pause(); state.audio = null;
   state.notificationAudioContext?.close().catch(() => {}); state.notificationAudioContext = null;
   if (state.recording) { state.recording.stream.getTracks().forEach((track) => track.stop()); state.recording = null; }
@@ -2232,7 +2572,8 @@ async function logout() {
   revokeUrls(); state.peopleLoadToken++;
   Object.assign(state, {
     user: null, privateKey: null, keyBackup: null, currentPeer: null, currentUserProfile: null, viewingProfileId: null, viewedProfile: null,
-    chatList: [], users: [], friends: [], incomingRequests: [], usersQuery: '', posts: [], profilePosts: [], profileTracks: [], profileClips: [], tracks: [], clips: [], activeMessages: [], pendingMessageIds: new Set(),
+    chatSearch: '', chatList: [], users: [], friends: [], incomingRequests: [], usersQuery: '', posts: [], profilePosts: [], profileTracks: [], profileClips: [], tracks: [], clips: [], activeMessages: [], pendingMessageIds: new Set(),
+    globalSearchResults: null, globalSearchQuery: '', globalSearchLoadingQuery: '',
     settings: null, blockedUsers: [], sessions: [],
     postDraft: null, postDrafts: { photos: [], music: null, video: null, file: null }, trackDraft: null, clipDraft: null, profileAvatarDraft: null, typingPeerId: null, friendsFinderOpen: false,
     expandedPostId: null, expandedClipId: null, openPostMenuId: null, activePage: 'chats'
@@ -2240,9 +2581,13 @@ async function logout() {
   applyUserSettings(null);
   showAuth({ mode: 'login', hasAccounts: true });
 }
-function openNotificationModal() {
-  const { body } = createModal('Уведомления', 'Новых уведомлений пока нет. Когда кто-нибудь напишет или ответит, вы увидите это здесь.');
-  body.append(emptyState('bell', 'Пока тихо', 'Уведомления появятся после активности в аккаунте.', '', ''));
+async function openNotificationModal() {
+  try { await loadIncomingRequests(); } catch (error) { toast(error.message || 'Не удалось загрузить уведомления.'); }
+  const count = state.incomingRequests.length;
+  const { body } = createModal('Уведомления', count ? `${count} входящих заявок в друзья.` : 'Новых уведомлений пока нет. Когда появится активность, вы увидите её здесь.');
+  const list = el('div', 'incoming-request-list'); list.dataset.role = 'notification-requests'; body.append(list);
+  if (count) body.append(actionButton('Открыть все заявки', 'view-incoming-requests', 'users', 'secondary-button'));
+  state.modal.type = 'notifications'; renderNotificationRequests();
 }
 
 /* Delegated input and page actions */
@@ -2253,7 +2598,7 @@ root.addEventListener('keydown', (event) => {
   if (event.target.matches('[data-role="message-input"]') && event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.target.closest('form')?.requestSubmit(); }
   if (event.key === 'Escape' && state.modal) closeModal();
   else if (event.key === 'Escape' && state.openPostMenuId) { state.openPostMenuId = null; renderActivePosts(); }
-  else if (event.key === 'Escape') document.querySelector('.global-search.search-open')?.classList.remove('search-open');
+  else if (event.key === 'Escape') closeGlobalSearch();
 });
 
 // Page switching is a visibility/state update; the shared shell, navigation and styles are mounted once.
