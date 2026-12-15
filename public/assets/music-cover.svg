@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 600" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="80" y1="20" x2="518" y2="604" gradientUnits="userSpaceOnUse"><stop stop-color="#18233c"/><stop offset=".5" stop-color="#233c58"/><stop offset="1" stop-color="#0b101a"/></linearGradient>
+    <linearGradient id="light" x1="300" y1="26" x2="300" y2="555" gradientUnits="userSpaceOnUse"><stop stop-color="#b5d4f5" stop-opacity=".64"/><stop offset="1" stop-color="#65abef" stop-opacity="0"/></linearGradient>
+  </defs>
+  <path fill="url(#bg)" d="M0 0h600v600H0z"/>
+  <circle cx="302" cy="237" r="161" fill="url(#light)"/>
+  <path d="M0 424c115-54 207-54 301-15 110 45 194 38 299-16v207H0V424Z" fill="#121d2b"/>
+  <path d="M183 531c-7-115 6-212 46-273 18-27 39-41 73-41 44 0 69 33 81 82 17 69 22 144 22 232H183Z" fill="#090f18"/>
+  <path d="M248 245c1-63 23-102 65-102 42 0 63 38 63 97 0 34-10 63-30 80h-67c-20-20-31-44-31-75Z" fill="#111923"/>
+  <path d="M216 283c28 10 50 13 75 13 32 0 56-5 81-17M191 353c32 18 66 27 108 27 40 0 73-8 110-25M174 428c44 19 85 29 130 29 49 0 91-10 130-28" stroke="#89bde9" stroke-opacity=".28" stroke-width="4"/>
+  <path d="M48 68h504v464H48z" stroke="#e5edf5" stroke-opacity=".14" stroke-width="2"/>
+  <text x="70" y="90" fill="#d9e9f6" font-family="Arial,sans-serif" font-size="25" letter-spacing="8">КИНО</text>
+  <text x="68" y="558" fill="#f4f6f8" font-family="Arial,sans-serif" font-size="21" letter-spacing="5">ГРУППА КРОВИ</text>
+  <text x="70" y="584" fill="#8da8c0" font-family="Arial,sans-serif" font-size="12" letter-spacing="4">ПЕРЕИЗДАНИЕ • 1988</text>
+</svg>
