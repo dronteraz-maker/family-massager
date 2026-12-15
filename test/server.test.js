@@ -561,3 +561,219 @@ test('same-origin guard and cookie session protect the API', async (t) => {
   const meta = await request('/api/meta');
   assert.deepEqual(meta.payload, { hasAccounts: false });
 });
+
+test('user settings enforce field privacy for profile, search, posts, and protected media', async (t) => {
+  const { request } = await createTestApplication(t);
+  const owner = await request('/api/auth/register', { method: 'POST', body: {
+    ...registration('Ростовский Профиль', 'rostov_profile', 'settings-owner@example.test', 111),
+    bio: 'Секретная биография', school: 'Школа № 8', interests: 'Музыка', status: 'На связи'
+  } });
+  const viewer = await request('/api/auth/register', { method: 'POST', body: registration('Елена Читатель', 'elena_reader', 'settings-viewer@example.test', 112) });
+  const ownerCookie = cookieFrom(owner.response); const viewerCookie = cookieFrom(viewer.response);
+  const image = Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
+  const uploaded = await request('/api/media', { cookie: ownerCookie, method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Media-Kind': 'image' }, body: image });
+  assert.equal(uploaded.response.status, 201);
+  const post = await request('/api/posts', { cookie: ownerCookie, method: 'POST', body: { content: 'Открытая публикация', mediaId: uploaded.payload.media.id } });
+  assert.equal(post.response.status, 201);
+  await request(`/api/posts/${post.payload.post.id}/comments`, { cookie: ownerCookie, method: 'POST', body: { content: 'Комментарий автора' } });
+  const videoBytes = Buffer.concat([Buffer.from([0,0,0,24]), Buffer.from('ftypisom'), Buffer.alloc(16)]);
+  const uploadedVideo = await request('/api/media', { cookie: ownerCookie, method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Media-Kind': 'video' }, body: videoBytes });
+  assert.equal(uploadedVideo.response.status, 201);
+  const clip = await request('/api/clips', { cookie: ownerCookie, method: 'POST', body: { caption: 'Публичный клип', mediaId: uploadedVideo.payload.media.id } });
+  assert.equal(clip.response.status, 201);
+
+  const saved = await request('/api/settings', { cookie: ownerCookie, method: 'PATCH', body: {
+    profileVisibility: 'public', messagePrivacy: 'everyone', hideOnline: true,
+    fieldVisibility: { city: 'nobody', birthDate: 'nobody', school: 'friends', bio: 'friends', interests: 'nobody', status: 'nobody' },
+    preferences: { notifyMessages: false, sounds: true, pulseBrightness: 0.4 }
+  } });
+  assert.equal(saved.response.status, 200);
+  assert.equal(saved.payload.settings.hideOnline, true);
+  assert.equal(saved.payload.settings.preferences.notifyMessages, false);
+  const settings = await request('/api/settings', { cookie: ownerCookie });
+  assert.equal(settings.payload.privacy.profileVisibility, 'public');
+  assert.equal(settings.payload.settings.fieldVisibility.city, 'nobody');
+  assert.equal(settings.payload.blockedUsers.length, 0);
+
+  const directory = await request('/api/users', { cookie: viewerCookie });
+  const listed = directory.payload.users.find((user) => user.id === owner.payload.user.id);
+  assert.ok(listed);
+  assert.equal(listed.city, ''); assert.equal(listed.birthDate, ''); assert.equal(listed.school, '');
+  assert.equal(listed.bio, ''); assert.equal(listed.interests, ''); assert.equal(listed.status, '');
+  assert.deepEqual((await request(`/api/users?city=${encodeURIComponent('Ростов-на-Дону')}`, { cookie: viewerCookie })).payload.users, []);
+  assert.deepEqual((await request(`/api/users?q=${encodeURIComponent('Музыка')}`, { cookie: viewerCookie })).payload.users, []);
+
+  const content = await request(`/api/users/${owner.payload.user.id}/profile`, { cookie: viewerCookie });
+  assert.equal(content.response.status, 200);
+  assert.equal(content.payload.user.city, ''); assert.equal(content.payload.user.bio, '');
+  assert.equal(content.payload.posts[0].id, post.payload.post.id);
+  assert.equal(content.payload.posts[0].author.status, '');
+  assert.equal(content.payload.posts[0].comments[0].author.status, '');
+  assert.equal(content.payload.clips[0].author.status, '');
+  assert.equal((await request('/api/clips', { cookie: viewerCookie })).payload.clips[0].author.status, '');
+  assert.equal((await request(`/api/media/${uploaded.payload.media.id}`, { cookie: viewerCookie })).response.status, 200);
+
+  const closeProfile = await request('/api/settings', { cookie: ownerCookie, method: 'PATCH', body: { profileVisibility: 'private' } });
+  assert.equal(closeProfile.response.status, 200);
+  assert.equal((await request(`/api/users/${owner.payload.user.id}/profile`, { cookie: viewerCookie })).response.status, 404);
+  assert.deepEqual((await request('/api/posts?filter=all', { cookie: viewerCookie })).payload.posts, []);
+  assert.equal((await request(`/api/media/${uploaded.payload.media.id}`, { cookie: viewerCookie })).response.status, 404);
+
+  const invalid = await request('/api/settings', { cookie: ownerCookie, method: 'PATCH', body: { fieldVisibility: { city: 'anyone' } } });
+  assert.equal(invalid.response.status, 400);
+  assert.equal(invalid.payload.error.code, 'INVALID_SETTINGS');
+});
+
+test('feed filters apply friendship and profile visibility rules on the server', async (t) => {
+  const { request } = await createTestApplication(t);
+  const alice = await request('/api/auth/register', { method: 'POST', body: registration('Алиса Лента', 'alice_feed', 'feed-a@example.test', 121) });
+  const bob = await request('/api/auth/register', { method: 'POST', body: registration('Борис Друг', 'boris_friend', 'feed-b@example.test', 122) });
+  const carol = await request('/api/auth/register', { method: 'POST', body: registration('Карина Знакомая', 'karina_user', 'feed-c@example.test', 123) });
+  const dmitry = await request('/api/auth/register', { method: 'POST', body: registration('Дмитрий Закрытый', 'dmitry_closed', 'feed-d@example.test', 124) });
+  const cookies = [alice, bob, carol, dmitry].map((account) => cookieFrom(account.response));
+  await request('/api/profile', { cookie: cookies[2], method: 'PATCH', body: { profileVisibility: 'friends' } });
+  await request('/api/profile', { cookie: cookies[3], method: 'PATCH', body: { profileVisibility: 'private' } });
+  const posts = [];
+  for (const [index, cookie] of cookies.entries()) {
+    const created = await request('/api/posts', { cookie, method: 'POST', body: { content: `Запись автора ${index}` } });
+    assert.equal(created.response.status, 201); posts.push(created.payload.post.id);
+  }
+  await request(`/api/friends/${bob.payload.user.id}/request`, { cookie: cookies[0], method: 'POST', body: {} });
+  await request(`/api/friends/${alice.payload.user.id}/accept`, { cookie: cookies[1], method: 'POST', body: {} });
+
+  const friendsOnly = await request('/api/posts?filter=friends', { cookie: cookies[0] });
+  assert.deepEqual(friendsOnly.payload.posts.map((post) => post.id).sort(), [posts[0], posts[1]].sort());
+  const allPeople = await request('/api/posts?filter=all', { cookie: cookies[0] });
+  assert.deepEqual(allPeople.payload.posts.map((post) => post.id).sort(), [posts[0], posts[1]].sort());
+  const recommendations = await request('/api/posts?filter=recommendations', { cookie: cookies[0] });
+  assert.deepEqual(recommendations.payload.posts.map((post) => post.id), [posts[1]]);
+
+  await request(`/api/friends/${carol.payload.user.id}/request`, { cookie: cookies[0], method: 'POST', body: {} });
+  await request(`/api/friends/${alice.payload.user.id}/accept`, { cookie: cookies[2], method: 'POST', body: {} });
+  const friendsAfterAccept = await request('/api/posts?filter=friends', { cookie: cookies[0] });
+  assert.deepEqual(friendsAfterAccept.payload.posts.map((post) => post.id).sort(), [posts[0], posts[1], posts[2]].sort());
+  const stillNoPrivate = await request('/api/posts?filter=all', { cookie: cookies[0] });
+  assert.equal(stillNoPrivate.payload.posts.some((post) => post.id === posts[3]), false);
+});
+
+test('posts support multiple attachments, 100 MB audio policy, safe files and private polls', async (t) => {
+  const { application, request } = await createTestApplication(t);
+  const author = await request('/api/auth/register', { method: 'POST', body: registration('Пётр Вложенный', 'petr_attach', 'attach-author@example.test', 131) });
+  const viewer = await request('/api/auth/register', { method: 'POST', body: registration('Софья Просмотр', 'sofia_viewer', 'attach-viewer@example.test', 132) });
+  const authorCookie = cookieFrom(author.response); const viewerCookie = cookieFrom(viewer.response);
+  const photo = Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
+  const imageA = await request('/api/media', { cookie: authorCookie, method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Media-Kind': 'image' }, body: photo });
+  const imageB = await request('/api/media', { cookie: authorCookie, method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Media-Kind': 'image' }, body: photo });
+  const audioBytes = Buffer.concat([Buffer.from('ID3'), Buffer.alloc(24)]);
+  const audio = await request('/api/media', { cookie: authorCookie, method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Media-Kind': 'audio' }, body: audioBytes });
+  const videoBytes = Buffer.concat([Buffer.from([0,0,0,24]), Buffer.from('ftypisom'), Buffer.alloc(16)]);
+  const video = await request('/api/media', { cookie: authorCookie, method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Media-Kind': 'video' }, body: videoBytes });
+  const file = await request('/api/post-files', { cookie: authorCookie, method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent('план.txt'), 'X-File-Mime': 'text/plain' }, body: Buffer.from('приватный файл') });
+  for (const result of [imageA, imageB, audio, video, file]) assert.equal(result.response.status, 201);
+
+  const post = await request('/api/posts', { cookie: authorCookie, method: 'POST', body: {
+    content: 'Вложения, место и настроение', location: 'Ростов-на-Дону', mood: 'Вдохновение',
+    attachments: [
+      { kind: 'photo', mediaId: imageA.payload.media.id }, { kind: 'photo', mediaId: imageB.payload.media.id },
+      { kind: 'music', mediaId: audio.payload.media.id, label: 'Звуки города' },
+      { kind: 'video', mediaId: video.payload.media.id }, { kind: 'file', fileId: file.payload.file.id }
+    ],
+    poll: { question: 'Какой вариант?', options: ['Первый', 'Второй', 'Третий'], anonymous: true, multiple: true }
+  } });
+  assert.equal(post.response.status, 201);
+  assert.equal(post.payload.post.attachments.length, 5);
+  assert.equal(post.payload.post.location, 'Ростов-на-Дону');
+  assert.equal(post.payload.post.mood, 'Вдохновение');
+  assert.equal(post.payload.post.poll.anonymous, true);
+  assert.equal(post.payload.post.poll.options.length, 3);
+  const fileUrl = post.payload.post.attachments.find((attachment) => attachment.kind === 'file').fileUrl;
+  const download = await request(fileUrl, { cookie: viewerCookie });
+  assert.equal(download.response.status, 200);
+  assert.match(download.response.headers.get('content-disposition'), /attachment/);
+  const vote = await request(`/api/posts/${post.payload.post.id}/vote`, { cookie: viewerCookie, method: 'POST', body: { optionIndexes: [0, 2] } });
+  assert.equal(vote.response.status, 200);
+  assert.deepEqual(vote.payload.poll.myVotes, [0, 2]);
+  assert.equal(vote.payload.poll.options[0].votes, 1);
+  assert.equal(Object.hasOwn(vote.payload.poll, 'voters'), false);
+  const invalidPoll = await request('/api/posts', { cookie: authorCookie, method: 'POST', body: { poll: { question: 'Недостаточно', options: ['Только один'], anonymous: false, multiple: false } } });
+  assert.equal(invalidPoll.response.status, 400);
+  assert.equal(invalidPoll.payload.error.code, 'INVALID_POLL');
+  const stolenFile = await request('/api/posts', { cookie: viewerCookie, method: 'POST', body: { attachments: [{ kind: 'file', fileId: file.payload.file.id }] } });
+  assert.equal(stolenFile.response.status, 400);
+
+  const largeAudio = Buffer.alloc(20 * 1024 * 1024 + 1); largeAudio.write('ID3');
+  const largeUpload = await request('/api/media', { cookie: authorCookie, method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Media-Kind': 'audio' }, body: largeAudio });
+  assert.equal(largeUpload.response.status, 201);
+  assert.ok(largeUpload.payload.media.size > 20 * 1024 * 1024);
+
+  const removedPost = await request(`/api/posts/${post.payload.post.id}`, { cookie: authorCookie, method: 'DELETE' });
+  assert.equal(removedPost.response.status, 200);
+  for (const mediaId of [imageA.payload.media.id, imageB.payload.media.id, audio.payload.media.id, video.payload.media.id]) {
+    assert.equal(application.store.db.prepare('SELECT 1 FROM media WHERE id=?').get(mediaId), undefined);
+  }
+  assert.equal(application.store.db.prepare('SELECT 1 FROM post_files WHERE id=?').get(file.payload.file.id), undefined);
+  assert.ok(application.store.db.prepare('SELECT 1 FROM media WHERE id=?').get(largeUpload.payload.media.id));
+});
+
+test('sessions, password changes, account export, deactivation and deletion are protected', async (t) => {
+  const { application, request } = await createTestApplication(t);
+  const registered = await request('/api/auth/register', { method: 'POST', body: registration('Артём Безопасный', 'artem_secure', 'secure-account@example.test', 141) });
+  const firstCookie = cookieFrom(registered.response);
+  const secondLogin = await request('/api/auth/login', { method: 'POST', body: { login: 'artem_secure', password: 'A-strong-password-482!' } });
+  const secondCookie = cookieFrom(secondLogin.response);
+  const sessions = await request('/api/sessions', { cookie: firstCookie });
+  assert.equal(sessions.response.status, 200);
+  assert.equal(sessions.payload.sessions.length, 2);
+  assert.equal(sessions.payload.sessions.filter((session) => session.current).length, 1);
+
+  const changed = await request('/api/account/password', { cookie: firstCookie, method: 'POST', body: {
+    currentPassword: 'A-strong-password-482!', newPassword: 'A-new-strong-password-849!', keyBackup: makeKeyBackup(142)
+  } });
+  assert.equal(changed.response.status, 200);
+  assert.equal((await request('/api/settings', { cookie: secondCookie })).response.status, 401);
+  assert.equal((await request('/api/auth/login', { method: 'POST', body: { login: 'artem_secure', password: 'A-strong-password-482!' } })).response.status, 401);
+  const newLogin = await request('/api/auth/login', { method: 'POST', body: { login: 'artem_secure', password: 'A-new-strong-password-849!' } });
+  assert.equal(newLogin.response.status, 200);
+  const currentCookie = cookieFrom(newLogin.response);
+  const backupUpdate = await request('/api/account/key-backup', { cookie: currentCookie, method: 'PATCH', body: { currentPassword: 'A-new-strong-password-849!', keyBackup: makeKeyBackup(143) } });
+  assert.equal(backupUpdate.response.status, 200);
+  const exported = await request('/api/account/export', { cookie: currentCookie });
+  assert.equal(exported.response.status, 200);
+  assert.ok(exported.payload.profile);
+  assert.ok(Array.isArray(exported.payload.posts));
+
+  const deactivated = await request('/api/account/deactivate', { cookie: currentCookie, method: 'POST', body: { confirm: 'DEACTIVATE' } });
+  assert.equal(deactivated.response.status, 200);
+  assert.equal((await request('/api/posts', { cookie: currentCookie })).response.status, 403);
+  assert.equal((await request('/api/session', { cookie: currentCookie })).payload.user.deactivated, true);
+  const reactivated = await request('/api/account/reactivate', { cookie: currentCookie, method: 'POST', body: {} });
+  assert.equal(reactivated.response.status, 200);
+  assert.equal((await request('/api/posts', { cookie: currentCookie })).response.status, 200);
+
+  const wrongDelete = await request('/api/account', { cookie: currentCookie, method: 'DELETE', body: { confirm: 'DELETE', password: 'incorrect' } });
+  assert.equal(wrongDelete.response.status, 401);
+  const deleted = await request('/api/account', { cookie: currentCookie, method: 'DELETE', body: { confirm: 'DELETE', password: 'A-new-strong-password-849!' } });
+  assert.equal(deleted.response.status, 200);
+  assert.equal(application.store.countUsers(), 0);
+  assert.equal((await request('/api/settings', { cookie: currentCookie })).response.status, 401);
+});
+
+test('blocking removes existing friend/content access and can be reversed', async (t) => {
+  const { request } = await createTestApplication(t);
+  const first = await request('/api/auth/register', { method: 'POST', body: registration('Юлия Блок', 'yulia_block', 'block-a@example.test', 151) });
+  const second = await request('/api/auth/register', { method: 'POST', body: registration('Илья Блок', 'ilya_block', 'block-b@example.test', 152) });
+  const aCookie = cookieFrom(first.response); const bCookie = cookieFrom(second.response);
+  const post = await request('/api/posts', { cookie: bCookie, method: 'POST', body: { content: 'Видно до блокировки' } });
+  await request(`/api/friends/${second.payload.user.id}/request`, { cookie: aCookie, method: 'POST', body: {} });
+  await request(`/api/friends/${first.payload.user.id}/accept`, { cookie: bCookie, method: 'POST', body: {} });
+  const blocked = await request(`/api/blocks/${second.payload.user.id}`, { cookie: aCookie, method: 'POST', body: {} });
+  assert.equal(blocked.response.status, 200);
+  assert.deepEqual((await request('/api/friends', { cookie: aCookie })).payload.friends, []);
+  assert.deepEqual((await request('/api/posts?filter=all', { cookie: aCookie })).payload.posts, []);
+  assert.equal((await request(`/api/users/${second.payload.user.id}`, { cookie: aCookie })).response.status, 404);
+  assert.equal((await request(`/api/friends/${second.payload.user.id}/request`, { cookie: aCookie, method: 'POST', body: {} })).response.status, 403);
+  assert.equal((await request('/api/blocks', { cookie: aCookie })).payload.blockedUsers[0].id, second.payload.user.id);
+  const unblocked = await request(`/api/blocks/${second.payload.user.id}`, { cookie: aCookie, method: 'DELETE' });
+  assert.equal(unblocked.response.status, 200);
+  assert.equal((await request('/api/posts?filter=all', { cookie: aCookie })).payload.posts[0].id, post.payload.post.id);
+});

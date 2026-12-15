@@ -74,7 +74,7 @@ const PROFILE_FIELD_LIMITS = Object.freeze({
 });
 const GENDER_VALUES = new Set(['female', 'male', 'other']);
 const MESSAGE_PRIVACY_VALUES = new Set(['everyone', 'friends', 'nobody']);
-const PROFILE_VISIBILITY_VALUES = new Set(['public', 'friends']);
+const PROFILE_VISIBILITY_VALUES = new Set(['public', 'friends', 'private']);
 function validateProfileFields(input = {}, { partial = false } = {}) {
   const fields = {};
   for (const [key, maxLength] of Object.entries(PROFILE_FIELD_LIMITS)) {
@@ -116,9 +116,48 @@ function validatePrivacySettings(input = {}, { partial = false } = {}) {
   }
   return fields;
 }
+const PROFILE_VISIBILITY_FIELDS = new Set(['birthDate', 'city', 'gender', 'school', 'education', 'work', 'interests', 'bio', 'status']);
+const SETTING_PREFERENCES = new Set(['sounds', 'notifyMessages', 'notifyFriendRequests', 'browserNotifications', 'backgroundPulse']);
+function validateUserSettings(input = {}) {
+  const output = {};
+  if (Object.hasOwn(input, 'fieldVisibility')) {
+    if (!input.fieldVisibility || typeof input.fieldVisibility !== 'object' || Array.isArray(input.fieldVisibility)) throw new Error('Некорректные настройки видимости полей.');
+    const fields = {};
+    for (const [key, value] of Object.entries(input.fieldVisibility)) {
+      if (!PROFILE_VISIBILITY_FIELDS.has(key) || !['everyone', 'friends', 'nobody'].includes(value)) throw new Error('Некорректное правило видимости поля анкеты.');
+      fields[key] = value;
+    }
+    output.fieldVisibility = fields;
+  }
+  if (Object.hasOwn(input, 'hideOnline')) {
+    if (typeof input.hideOnline !== 'boolean') throw new Error('Настройка скрытия статуса должна быть логической.');
+    output.hideOnline = input.hideOnline;
+  }
+  if (Object.hasOwn(input, 'preferences')) {
+    if (!input.preferences || typeof input.preferences !== 'object' || Array.isArray(input.preferences)) throw new Error('Некорректные настройки интерфейса.');
+    const preferences = {};
+    for (const [key, value] of Object.entries(input.preferences)) {
+      if (SETTING_PREFERENCES.has(key)) {
+        if (typeof value !== 'boolean') throw new Error(`Параметр «${key}» должен быть логическим.`);
+        preferences[key] = value;
+      } else if (key === 'pulseBrightness') {
+        if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) throw new Error('Яркость анимации должна быть от 0 до 1.');
+        preferences[key] = value;
+      } else throw new Error('Неизвестный параметр интерфейса.');
+    }
+    output.preferences = preferences;
+  }
+  return output;
+}
 
 function validateRegistration(input = {}) {
-  const fullName = String(input.fullName || '').trim().replace(/\s+/g, ' ');
+  let fullName;
+  if (Object.hasOwn(input, 'firstName') || Object.hasOwn(input, 'lastName')) {
+    const firstName = typeof input.firstName === 'string' ? input.firstName.trim().replace(/\s+/g, ' ') : '';
+    const lastName = typeof input.lastName === 'string' ? input.lastName.trim().replace(/\s+/g, ' ') : '';
+    if (!firstName || !lastName || firstName.length > 40 || lastName.length > 40) throw new Error('Укажите имя и фамилию отдельно.');
+    fullName = `${firstName} ${lastName}`;
+  } else fullName = String(input.fullName || '').trim().replace(/\s+/g, ' ');
   const username = String(input.username || '').trim().replace(/^@/, '').toLocaleLowerCase('en-US');
   const login = normalizeLogin(input.login);
   const password = String(input.password || '');
@@ -187,6 +226,7 @@ module.exports = {
   normalizeLogin,
   validateProfileFields,
   validatePrivacySettings,
+  validateUserSettings,
   validateRegistration,
   validatePublicKey,
   validateKeyBackup,

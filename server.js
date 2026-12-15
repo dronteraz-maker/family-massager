@@ -8,7 +8,8 @@ const { Server } = require('socket.io');
 const { createStore } = require('./server/store');
 const {
   hashPassword, hashPasswordAsync, verifyPasswordAsync, sha256, createSessionToken, parseCookies,
-  normalizeLogin, validateProfileFields, validatePrivacySettings, validateRegistration, validateMessageEnvelope, SESSION_TTL_MS
+  normalizeLogin, validateProfileFields, validatePrivacySettings, validateUserSettings, validateKeyBackup,
+  validateRegistration, validateMessageEnvelope, SESSION_TTL_MS
 } = require('./server/security');
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -116,7 +117,9 @@ function sniffMime(buffer, kind) {
   return null;
 }
 function sanitizeFilename(value) {
-  return String(value || 'media').replace(/[\r\n\0]/g, '').split(/[\\/]/).pop().slice(0, 180) || 'media';
+  let name = String(value || 'media');
+  try { name = decodeURIComponent(name); } catch { /* Keep raw filenames that were not URI-encoded. */ }
+  return name.replace(/[\r\n\0]/g, '').split(/[\\/]/).pop().slice(0, 180) || 'media';
 }
 function serializeMediaHeaders(res, media) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -166,6 +169,9 @@ function createApplication(options = {}) {
       if (token) store.deleteSession(token);
       clearSessionCookie(res);
       return jsonError(res, 401, 'Войдите в Пульс, чтобы продолжить.', 'AUTH_REQUIRED');
+    }
+    if (account.deactivated_at && !req.path.startsWith('/api/account/') && req.path !== '/api/settings' && req.path !== '/api/auth/logout') {
+      return jsonError(res, 403, 'Аккаунт деактивирован. Откройте настройки, чтобы восстановить его.', 'ACCOUNT_DEACTIVATED');
     }
     req.sessionToken = token;
     req.account = account;
@@ -254,6 +260,12 @@ function createApplication(options = {}) {
   app.get('/api/friends', requireAuth, (req, res) => {
     res.json(store.listFriends(req.user.id, onlineSet));
   });
+  app.get('/api/users/:id/profile', requireAuth, (req, res) => {
+    const profile = store.getUserProfileContent(req.user.id, req.params.id, onlineSet);
+    if (!profile) return jsonError(res, 404, 'Пользователь не найден или закрыл профиль.', 'USER_NOT_FOUND');
+    for (const post of profile.posts) post.comments = store.listComments(post.id, req.user.id);
+    res.json(profile);
+  });
   app.get('/api/users/:id', requireAuth, (req, res) => {
     const user = store.getProfileForViewer(req.user.id, req.params.id, onlineSet.has(req.params.id));
     if (!user || user.id === req.user.id) return jsonError(res, 404, 'Пользователь не найден или закрыл профиль.', 'USER_NOT_FOUND');
@@ -264,13 +276,23 @@ function createApplication(options = {}) {
     const previous = store.getFriendshipStatus(req.user.id, peerId);
     const status = store.requestFriend(req.user.id, peerId);
     if (status === 'invalid') return jsonError(res, 404, 'Пользователь не найден.', 'USER_NOT_FOUND');
+    if (status === 'blocked') return jsonError(res, 403, 'Нельзя отправить заявку этому пользователю.', 'USER_BLOCKED');
     const created = previous === 'none' && status === 'pending-outgoing';
+    if (created) {
+      const requester = store.getProfileForViewer(peerId, req.user.id, onlineSet.has(req.user.id), { allowPrivateIdentity: true });
+      io.to(`user:${peerId}`).emit('friend-request:new', { user: requester && {
+        id: requester.id, fullName: requester.fullName, username: requester.username, avatarUrl: requester.avatarUrl, status: requester.status
+      } });
+    } else if (status === 'accepted' && previous !== 'accepted') {
+      io.to(`user:${req.user.id}`).to(`user:${peerId}`).emit('friendship:update', { status: 'accepted' });
+    }
     return res.status(created ? 201 : 200).json({ status });
   });
   app.post('/api/friends/:userId/accept', requireAuth, (req, res) => {
     const peerId = String(req.params.userId || '');
     if (!store.getAccount(peerId) || peerId === req.user.id) return jsonError(res, 404, 'Заявка не найдена.', 'FRIEND_REQUEST_NOT_FOUND');
     if (!store.acceptFriendRequest(req.user.id, peerId)) return jsonError(res, 409, 'Входящая заявка не найдена или уже обработана.', 'FRIEND_REQUEST_NOT_FOUND');
+    io.to(`user:${req.user.id}`).to(`user:${peerId}`).emit('friendship:update', { status: 'accepted' });
     res.json({ status: 'accepted' });
   });
   app.delete('/api/friends/:userId', requireAuth, (req, res) => {
@@ -304,6 +326,95 @@ function createApplication(options = {}) {
     res.json({ user });
   });
 
+  app.get('/api/settings', requireAuth, (req, res) => {
+    res.json({ settings: store.getSettings(req.user.id), privacy: { messagePrivacy: req.account.message_privacy || 'everyone', profileVisibility: req.account.profile_visibility || 'public' }, blockedUsers: store.listBlockedUsers(req.user.id) });
+  });
+  app.patch('/api/settings', requireAuth, (req, res) => {
+    let settings; let privacy;
+    try { settings = validateUserSettings(req.body || {}); privacy = validatePrivacySettings(req.body || {}, { partial: true }); }
+    catch (error) { return jsonError(res, 400, error.message, 'INVALID_SETTINGS'); }
+    if (!Object.keys(settings).length && !Object.keys(privacy).length) return jsonError(res, 400, 'Нет настроек для сохранения.', 'EMPTY_UPDATE');
+    const saved = Object.keys(settings).length ? store.updateSettings(req.user.id, settings) : store.getSettings(req.user.id);
+    const user = Object.keys(privacy).length ? store.updateProfile(req.user.id, privacy) : store.getProfile(req.user.id, onlineSet.has(req.user.id));
+    if (Object.hasOwn(settings, 'hideOnline')) io.emit('presence:update', { userId: req.user.id, online: store.isOnlineVisible(req.user.id) && onlineSet.has(req.user.id) });
+    res.json({ settings: saved, user });
+  });
+  app.get('/api/blocks', requireAuth, (req, res) => res.json({ blockedUsers: store.listBlockedUsers(req.user.id) }));
+  app.post('/api/blocks/:userId', requireAuth, (req, res) => {
+    const blocked = store.blockUser(req.user.id, req.params.userId);
+    if (!blocked) return jsonError(res, 404, 'Пользователь не найден или уже заблокирован.', 'BLOCK_FAILED');
+    res.json({ blocked: true, blockedUsers: store.listBlockedUsers(req.user.id) });
+  });
+  app.delete('/api/blocks/:userId', requireAuth, (req, res) => {
+    const removed = store.unblockUser(req.user.id, req.params.userId);
+    if (!removed) return jsonError(res, 404, 'Пользователь не найден в чёрном списке.', 'BLOCK_NOT_FOUND');
+    res.json({ removed: true });
+  });
+  app.get('/api/sessions', requireAuth, (req, res) => res.json({ sessions: store.listSessions(req.user.id, req.sessionToken) }));
+  app.delete('/api/sessions/:sessionId', requireAuth, (req, res) => {
+    const sessionId = String(req.params.sessionId || '').toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(sessionId)) return jsonError(res, 400, 'Некорректный идентификатор сессии.', 'INVALID_SESSION');
+    if (sessionId === sha256(req.sessionToken)) return jsonError(res, 400, 'Текущую сессию нельзя завершить отсюда.', 'CURRENT_SESSION');
+    if (!store.deleteSessionByHash(req.user.id, sessionId)) return jsonError(res, 404, 'Сессия не найдена.', 'SESSION_NOT_FOUND');
+    io.in(`session:${sessionId}`).disconnectSockets(true);
+    res.json({ removed: true });
+  });
+  app.post('/api/account/password', requireAuth, async (req, res) => {
+    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    if (newPassword.length < 10 || newPassword.length > 128) return jsonError(res, 400, 'Новый пароль должен содержать от 10 до 128 символов.', 'INVALID_PASSWORD');
+    let keyBackup;
+    try { keyBackup = validateKeyBackup(req.body?.keyBackup); }
+    catch (error) { return jsonError(res, 400, error.message, 'INVALID_KEY_BACKUP'); }
+    try {
+      if (!await verifyPasswordAsync(currentPassword, req.account)) return jsonError(res, 401, 'Текущий пароль неверен.', 'CURRENT_PASSWORD_INVALID');
+      const record = await hashPasswordAsync(newPassword);
+      const sessions = store.listSessions(req.user.id, req.sessionToken);
+      store.updatePassword(req.user.id, record, keyBackup);
+      for (const session of sessions) if (!session.current) {
+        store.deleteSessionByHash(req.user.id, session.id); io.in(`session:${session.id}`).disconnectSockets(true);
+      }
+      res.json({ changed: true });
+    } catch (error) { return jsonError(res, 500, 'Не удалось изменить пароль.', 'PASSWORD_CHANGE_FAILED'); }
+  });
+  app.patch('/api/account/key-backup', requireAuth, async (req, res) => {
+    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    let backup;
+    try { backup = validateKeyBackup(req.body?.keyBackup); }
+    catch (error) { return jsonError(res, 400, error.message, 'INVALID_KEY_BACKUP'); }
+    try {
+      if (!await verifyPasswordAsync(currentPassword, req.account)) return jsonError(res, 401, 'Пароль неверен.', 'CURRENT_PASSWORD_INVALID');
+      store.updateKeyBackup(req.user.id, backup); res.json({ saved: true });
+    } catch { res.status(500).json({ error: { message: 'Не удалось обновить резервную копию ключа.', code: 'KEY_BACKUP_FAILED' } }); }
+  });
+  app.get('/api/account/export', requireAuth, (req, res) => {
+    const data = store.exportUserData(req.user.id);
+    res.setHeader('Content-Disposition', 'attachment; filename="pulse-account-export.json"');
+    res.json(data);
+  });
+  app.post('/api/account/deactivate', requireAuth, (req, res) => {
+    if (req.body?.confirm !== 'DEACTIVATE') return jsonError(res, 400, 'Для подтверждения введите DEACTIVATE.', 'CONFIRMATION_REQUIRED');
+    store.setDeactivated(req.user.id, true);
+    io.in(`user:${req.user.id}`).disconnectSockets(true);
+    io.emit('presence:update', { userId: req.user.id, online: false });
+    res.json({ deactivated: true });
+  });
+  app.post('/api/account/reactivate', requireAuth, (req, res) => {
+    store.setDeactivated(req.user.id, false);
+    io.emit('presence:update', { userId: req.user.id, online: onlineSet.has(req.user.id) && store.isOnlineVisible(req.user.id) });
+    res.json({ deactivated: false });
+  });
+  app.delete('/api/account', requireAuth, async (req, res) => {
+    if (req.body?.confirm !== 'DELETE') return jsonError(res, 400, 'Для подтверждения введите DELETE.', 'CONFIRMATION_REQUIRED');
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    try {
+      if (!await verifyPasswordAsync(password, req.account)) return jsonError(res, 401, 'Пароль неверен.', 'CURRENT_PASSWORD_INVALID');
+      const userId = req.user.id;
+      store.deleteAccount(userId); io.in(`user:${userId}`).disconnectSockets(true); clearSessionCookie(res);
+      return res.json({ deleted: true });
+    } catch { return jsonError(res, 500, 'Не удалось удалить аккаунт.', 'ACCOUNT_DELETE_FAILED'); }
+  });
+
   app.get('/api/chats', requireAuth, (req, res) => res.json({ chats: store.listChats(req.user.id, onlineSet) }));
   app.get('/api/messages/:peerId', requireAuth, (req, res) => {
     const peer = store.getProfileForViewer(req.user.id, req.params.peerId, onlineSet.has(req.params.peerId), { allowPrivateIdentity: true });
@@ -327,23 +438,45 @@ function createApplication(options = {}) {
     }
   });
 
-  app.post('/api/media', requireAuth, uploadLimit, express.raw({ type: 'application/octet-stream', limit: '50mb' }), (req, res) => {
+  app.post('/api/media', requireAuth, uploadLimit, express.raw({ type: 'application/octet-stream', limit: '102mb' }), (req, res) => {
     if (!Buffer.isBuffer(req.body) || !req.body.length) return jsonError(res, 400, 'Файл пустой.', 'EMPTY_FILE');
     const kind = String(req.get('x-media-kind') || '');
     if (!['image', 'audio', 'video'].includes(kind)) return jsonError(res, 400, 'Неизвестный тип файла.', 'INVALID_MEDIA_KIND');
-    const maxSize = { image: 10, audio: 20, video: 50 }[kind] * 1024 * 1024;
+    const maxSize = { image: 10, audio: 100, video: 50 }[kind] * 1024 * 1024;
     if (req.body.length > maxSize) return jsonError(res, 413, `Файл превышает лимит ${maxSize / 1024 / 1024} МБ.`, 'FILE_TOO_LARGE');
     const mime = sniffMime(req.body, kind);
     if (!mime) return jsonError(res, 415, 'Содержимое файла не соответствует допустимому типу.', 'INVALID_FILE_SIGNATURE');
     try {
       const id = store.addMedia({ ownerId: req.user.id, kind, mime, originalName: sanitizeFilename(req.get('x-file-name')), isPublic: true, data: req.body });
       res.status(201).json({ media: { id, url: `/api/media/${id}`, kind, mime, size: req.body.length } });
-    } catch (error) { jsonError(res, 500, 'Не удалось сохранить файл.', 'MEDIA_SAVE_FAILED'); }
+    } catch { jsonError(res, 500, 'Не удалось сохранить файл.', 'MEDIA_SAVE_FAILED'); }
   });
-  app.post('/api/media/encrypted', requireAuth, uploadLimit, express.raw({ type: 'application/octet-stream', limit: '51mb' }), (req, res) => {
-    const maxCiphertextSize = 50 * 1024 * 1024 + 16;
+  app.post('/api/post-files', requireAuth, uploadLimit, express.raw({ type: 'application/octet-stream', limit: '21mb' }), (req, res) => {
+    if (!Buffer.isBuffer(req.body) || !req.body.length) return jsonError(res, 400, 'Файл пустой.', 'EMPTY_FILE');
+    const maxSize = 20 * 1024 * 1024;
+    if (req.body.length > maxSize) return jsonError(res, 413, 'Файл публикации превышает лимит 20 МБ.', 'FILE_TOO_LARGE');
+    const name = sanitizeFilename(req.get('x-file-name'));
+    const requestedMime = String(req.get('x-file-mime') || '').slice(0, 120);
+    const mime = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(requestedMime) ? requestedMime : 'application/octet-stream';
+    try {
+      const id = store.addPostFile({ ownerId: req.user.id, name, mime, data: req.body });
+      res.status(201).json({ file: { id, name, mime, size: req.body.length } });
+    } catch { jsonError(res, 500, 'Не удалось сохранить файл публикации.', 'FILE_SAVE_FAILED'); }
+  });
+  app.get('/api/post-files/:id', requireAuth, (req, res) => {
+    const file = store.getPostFile(req.params.id, req.user.id);
+    if (!file) return jsonError(res, 404, 'Файл не найден или недоступен.', 'POST_FILE_NOT_FOUND');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', file.mime || 'application/octet-stream');
+    res.setHeader('Content-Length', String(file.data.length));
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.send(Buffer.from(file.data));
+  });
+  app.post('/api/media/encrypted', requireAuth, uploadLimit, express.raw({ type: 'application/octet-stream', limit: '101mb' }), (req, res) => {
+    const maxCiphertextSize = 100 * 1024 * 1024 + 16;
     if (!Buffer.isBuffer(req.body) || req.body.length < 16) return jsonError(res, 400, 'Зашифрованное вложение повреждено.', 'INVALID_CIPHERTEXT');
-    if (req.body.length > maxCiphertextSize) return jsonError(res, 413, 'Зашифрованное вложение превышает лимит 50 МБ.', 'FILE_TOO_LARGE');
+    if (req.body.length > maxCiphertextSize) return jsonError(res, 413, 'Зашифрованное вложение превышает лимит 100 МБ.', 'FILE_TOO_LARGE');
     try {
       const id = store.addMedia({ ownerId: req.user.id, kind: 'encrypted', mime: 'application/octet-stream', originalName: 'encrypted.bin', encrypted: true, data: req.body });
       res.status(201).json({ media: { id, size: req.body.length } });
@@ -356,17 +489,54 @@ function createApplication(options = {}) {
   });
 
   app.get('/api/posts', requireAuth, (req, res) => {
-    const posts = store.listPosts(req.user.id, req.query.mine === '1');
-    for (const post of posts) post.comments = store.listComments(post.id);
-    res.json({ posts });
+    const filter = ['friends', 'recommendations', 'all'].includes(req.query.filter) ? req.query.filter : 'all';
+    const posts = store.listPosts(req.user.id, req.query.mine === '1', filter);
+    for (const post of posts) post.comments = store.listComments(post.id, req.user.id);
+    res.json({ posts, filter });
   });
   app.post('/api/posts', requireAuth, (req, res) => {
     const content = String(req.body?.content || '').trim();
-    const mediaId = req.body?.mediaId ? String(req.body.mediaId) : null;
+    let attachments = req.body?.attachments ?? [];
+    const rawMediaId = req.body?.mediaId ? String(req.body.mediaId) : null;
+    if (!Array.isArray(attachments) || attachments.length > 12) return jsonError(res, 400, 'К записи можно прикрепить не более 12 вложений.', 'INVALID_ATTACHMENTS');
+    attachments = attachments.map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+      const kind = String(item.kind || '');
+      if (!['photo', 'music', 'video', 'file'].includes(kind)) return null;
+      const mediaId = item.mediaId ? String(item.mediaId) : null;
+      const fileId = item.fileId ? String(item.fileId) : null;
+      const trackId = item.trackId ? String(item.trackId) : null;
+      const expected = { photo: 'image', music: 'audio', video: 'video' }[kind];
+      if (expected && (!mediaId || !store.userOwnsMedia(req.user.id, mediaId, expected))) return null;
+      if (kind === 'file' && (!fileId || !store.userOwnsPostFile(req.user.id, fileId))) return null;
+      if (kind === 'music' && trackId) return null;
+      if (kind === 'file' && (mediaId || trackId)) return null;
+      if (kind !== 'file' && fileId) return null;
+      return { kind, mediaId, fileId, trackId, label: String(item.label || '').slice(0, 180) };
+    });
+    if (attachments.some((item) => !item)) return jsonError(res, 400, 'Одно из вложений не найдено или имеет неверный тип.', 'INVALID_ATTACHMENT');
+    if (rawMediaId && !attachments.some((item) => item.kind === 'photo' && item.mediaId === rawMediaId)) {
+      if (!store.userOwnsMedia(req.user.id, rawMediaId, 'image')) return jsonError(res, 400, 'Фотография не найдена или принадлежит другому пользователю.', 'INVALID_MEDIA');
+      attachments.unshift({ kind: 'photo', mediaId: rawMediaId, fileId: null, trackId: null, label: '' });
+    }
+    if (attachments.length > 12) return jsonError(res, 400, 'К записи можно прикрепить не более 12 вложений.', 'INVALID_ATTACHMENTS');
+    const pollInput = req.body?.poll;
+    let poll = null;
+    if (pollInput !== undefined && pollInput !== null) {
+      if (!pollInput || typeof pollInput !== 'object' || Array.isArray(pollInput)) return jsonError(res, 400, 'Некорректный опрос.', 'INVALID_POLL');
+      const question = typeof pollInput.question === 'string' ? pollInput.question.trim() : '';
+      const options = Array.isArray(pollInput.options) ? pollInput.options.map((value) => typeof value === 'string' ? value.trim() : '') : [];
+      if (!question || question.length > 200 || options.length < 2 || options.length > 6 || options.some((value) => !value || value.length > 100)) return jsonError(res, 400, 'Опрос должен содержать вопрос и от 2 до 6 вариантов.', 'INVALID_POLL');
+      if (new Set(options.map((value) => value.toLocaleLowerCase('ru-RU'))).size !== options.length) return jsonError(res, 400, 'Варианты опроса должны отличаться.', 'INVALID_POLL');
+      if (typeof pollInput.anonymous !== 'boolean' || typeof pollInput.multiple !== 'boolean') return jsonError(res, 400, 'Проверьте параметры опроса.', 'INVALID_POLL');
+      poll = { question, options, anonymous: pollInput.anonymous, multiple: pollInput.multiple };
+    }
+    const location = String(req.body?.location || '').trim(); const mood = String(req.body?.mood || '').trim();
     if (content.length > 4000) return jsonError(res, 400, 'Запись должна быть короче 4000 символов.', 'POST_TOO_LONG');
-    if (!content && !mediaId) return jsonError(res, 400, 'Добавьте текст или фотографию.', 'EMPTY_POST');
-    if (mediaId && !ensurePublicMedia(req, res, mediaId, 'image')) return;
-    const post = store.createPost({ authorId: req.user.id, content, mediaId });
+    if (location.length > 120 || mood.length > 80) return jsonError(res, 400, 'Локация или настроение слишком длинные.', 'INVALID_POST_META');
+    if (!content && !attachments.length && !poll) return jsonError(res, 400, 'Добавьте текст, вложение или опрос.', 'EMPTY_POST');
+    const mediaId = attachments.find((item) => item.kind === 'photo')?.mediaId || null;
+    const post = store.createPost({ authorId: req.user.id, content, mediaId, attachments, poll, location, mood });
     res.status(201).json({ post });
   });
   app.patch('/api/posts/:id', requireAuth, (req, res) => {
@@ -409,6 +579,13 @@ function createApplication(options = {}) {
     if (!store.getPost(req.params.id, req.user.id)) return jsonError(res, 404, 'Запись не найдена.', 'POST_NOT_FOUND');
     res.json(store.togglePostLike(req.params.id, req.user.id));
   });
+  app.post('/api/posts/:id/vote', requireAuth, (req, res) => {
+    if (!store.getPost(req.params.id, req.user.id)) return jsonError(res, 404, 'Запись не найдена.', 'POST_NOT_FOUND');
+    const indexes = req.body?.optionIndexes;
+    const poll = store.voteOnPoll(req.params.id, req.user.id, indexes);
+    if (!poll) return jsonError(res, 400, 'Выберите допустимый вариант опроса.', 'INVALID_VOTE');
+    res.json({ poll });
+  });
   app.post('/api/posts/:id/comments', requireAuth, (req, res) => {
     if (!store.getPost(req.params.id, req.user.id)) return jsonError(res, 404, 'Запись не найдена.', 'POST_NOT_FOUND');
     const content = String(req.body?.content || '').trim();
@@ -445,7 +622,7 @@ function createApplication(options = {}) {
     catch { jsonError(res, 404, 'Клип не найден.', 'CLIP_NOT_FOUND'); }
   });
   app.post('/api/clips/:id/comments', requireAuth, (req, res) => {
-    if (!store.db.prepare('SELECT 1 FROM clips WHERE id=?').get(req.params.id)) return jsonError(res, 404, 'Клип не найден.', 'CLIP_NOT_FOUND');
+    if (!store.getClip(req.params.id, req.user.id)) return jsonError(res, 404, 'Клип не найден или недоступен.', 'CLIP_NOT_FOUND');
     const content = String(req.body?.content || '').trim();
     if (!content || content.length > 500) return jsonError(res, 400, 'Комментарий должен содержать от 1 до 500 символов.', 'INVALID_COMMENT');
     const comment = store.addClipComment(req.params.id, req.user.id, content);
@@ -466,7 +643,7 @@ function createApplication(options = {}) {
   io.use((socket, next) => {
     const token = parseCookies(socket.handshake.headers.cookie)[COOKIE_NAME];
     const account = store.getSessionAccount(token);
-    if (!account) return next(new Error('Требуется авторизация'));
+    if (!account || account.deactivated_at) return next(new Error('Требуется активный аккаунт'));
     socket.data.userId = account.id;
     socket.data.sessionHash = sha256(token);
     next();
@@ -476,7 +653,7 @@ function createApplication(options = {}) {
     onlineCounts.set(userId, (onlineCounts.get(userId) || 0) + 1);
     socket.join(`user:${userId}`);
     socket.join(`session:${socket.data.sessionHash}`);
-    io.emit('presence:update', { userId, online: true });
+    io.emit('presence:update', { userId, online: store.isOnlineVisible(userId) && onlineSet.has(userId) });
     socket.on('chat:typing', (payload) => {
       const recipientId = typeof payload === 'string' ? payload : payload?.recipientId;
       const typing = typeof payload === 'object' && Boolean(payload?.typing);

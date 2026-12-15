@@ -35,15 +35,46 @@ export async function api(path, options = {}) {
   }
 }
 
-export async function uploadMedia(file, kind, encrypted = false) {
+function uploadWithProgress(path, file, headers, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest(); xhr.open('POST', path); xhr.withCredentials = true; xhr.timeout = 5 * 60 * 1000;
+    for (const [key, value] of new Headers(headers)) xhr.setRequestHeader(key, value);
+    xhr.upload.onprogress = (event) => {
+      if (typeof onProgress === 'function') onProgress(event.lengthComputable ? event.loaded / event.total * 100 : Math.min(99, event.loaded / file.size * 100), event.loaded, event.total || file.size);
+    };
+    xhr.onerror = () => reject(new Error('Не удалось загрузить файл. Проверьте соединение и повторите попытку.'));
+    xhr.ontimeout = () => reject(new Error('Загрузка заняла слишком много времени. Попробуйте ещё раз.'));
+    xhr.onabort = () => reject(new Error('Загрузка отменена.'));
+    xhr.onload = () => {
+      let payload = null; try { payload = JSON.parse(xhr.responseText); } catch { payload = null; }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const error = new Error(payload?.error?.message || 'Не удалось загрузить файл.'); error.code = payload?.error?.code || ''; error.status = xhr.status; reject(error); return;
+      }
+      if (typeof onProgress === 'function') onProgress(100, file.size, file.size);
+      resolve(payload || {});
+    };
+    xhr.send(file);
+  });
+}
+
+export async function uploadMedia(file, kind, encrypted = false, onProgress) {
   const path = encrypted ? '/api/media/encrypted' : '/api/media';
   const headers = new Headers({ 'Content-Type': 'application/octet-stream' });
   if (!encrypted) {
     headers.set('X-Media-Kind', kind);
     headers.set('X-File-Name', encodeURIComponent(file.name || 'media'));
   }
-  const response = await fetch(path, { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers, body: file });
-  return readResponse(response);
+  return uploadWithProgress(path, file, headers, onProgress);
+}
+
+export async function uploadPostFile(file, onProgress) {
+  const type = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(file.type || '') ? file.type : 'application/octet-stream';
+  const headers = new Headers({
+    'Content-Type': 'application/octet-stream',
+    'X-File-Name': encodeURIComponent(file.name || 'Документ'),
+    'X-File-Mime': type
+  });
+  return uploadWithProgress('/api/post-files', file, headers, onProgress);
 }
 
 export async function downloadMedia(mediaId) {

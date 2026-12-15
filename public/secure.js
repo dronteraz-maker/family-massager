@@ -63,8 +63,7 @@ export async function createIdentity(password) {
   return { publicKey, privateKey, keyBackup };
 }
 
-export async function unlockIdentity(password, backup) {
-  if (!globalThis.crypto?.subtle) throw new Error('Web Crypto недоступен в этом браузере.');
+async function unwrapPrivateKey(password, backup) {
   if (!backup || backup.algorithm !== 'PBKDF2-AES-GCM') throw new Error('Не найдена зашифрованная копия ключа.');
   const salt = fromBase64Url(backup.salt);
   const iv = fromBase64Url(backup.iv);
@@ -77,7 +76,18 @@ export async function unlockIdentity(password, backup) {
     ['decrypt']
   );
   const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, wrappingKey, fromBase64Url(backup.ciphertext));
-  return privateKeyFromJwk(JSON.parse(new TextDecoder().decode(plain)));
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+export async function unlockIdentity(password, backup) {
+  if (!globalThis.crypto?.subtle) throw new Error('Web Crypto недоступен в этом браузере.');
+  return privateKeyFromJwk(await unwrapPrivateKey(password, backup));
+}
+
+export async function rewrapIdentityBackup(currentPassword, newPassword, backup) {
+  if (!globalThis.crypto?.subtle) throw new Error('Web Crypto недоступен в этом браузере.');
+  const privateJwk = await unwrapPrivateKey(currentPassword, backup);
+  return wrapPrivateKey(privateJwk, newPassword);
 }
 
 export async function encryptPayload(privateKey, peerPublicKey, userId, peerId, payload) {
