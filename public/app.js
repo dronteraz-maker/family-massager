@@ -410,7 +410,7 @@ function showAuth({ mode = 'login', hasAccounts = true, unlock = false, prefillL
   state.authMode = mode; state.hasAccounts = hasAccounts; state.unlockMode = unlock; state.authError = error; state.prefillLogin = prefillLogin;
   document.title = 'ПУЛЬС — ближе к людям'; document.body.classList.remove('pulse-fixed-layout');
   root.replaceChildren();
-  const shell = el('main', 'auth-shell'); shell.append(el('div', 'auth-backdrop'));
+  const shell = el('main', 'auth-shell'); shell.append(el('div', 'auth-backdrop'), createPulseEcgLayer());
   const card = el('section', 'auth-card');
   append(card, authLogo());
   const title = el('h1', 'auth-title', unlock ? 'Разблокировать профиль' : (mode === 'register' ? 'Создайте свой Пульс' : 'С возвращением'));
@@ -565,7 +565,7 @@ function createPulseEcgLayer() {
 }
 function showDeactivatedAccount() {
   document.title = 'Аккаунт деактивирован — ПУЛЬС'; document.body.classList.remove('pulse-fixed-layout');
-  root.replaceChildren(); const shell = el('main', 'auth-shell'); const card = el('section', 'auth-card deactivated-card');
+  root.replaceChildren(); const shell = el('main', 'auth-shell'); shell.append(el('div', 'auth-backdrop'), createPulseEcgLayer()); const card = el('section', 'auth-card deactivated-card');
   append(card, authLogo(), el('h1', 'auth-title', 'Аккаунт деактивирован'), el('p', 'auth-subtitle', 'Профиль скрыт от других людей. Вы можете восстановить его или выйти из аккаунта.'));
   const actions = el('div', 'deactivated-actions'); actions.append(actionButton('Восстановить аккаунт', 'reactivate-account', 'check', 'primary-button'), actionButton('Выйти', 'logout', 'logout', 'secondary-button'));
   card.append(actions); shell.append(card); root.append(shell);
@@ -1203,7 +1203,7 @@ function renderChatList() {
     const profile = el('button', 'chat-peer-profile'); profile.type = 'button'; profile.dataset.action = 'open-user-profile'; profile.dataset.id = chat.peer.id; profile.setAttribute('aria-label', `Открыть профиль ${chat.peer.fullName}`);
     profile.append(avatar(chat.peer, ''));
     const time = el('time', 'chat-row-time', shortTime(chat.lastMessage.createdAt)); time.dateTime = new Date(chat.lastMessage.createdAt).toISOString();
-    append(row, open, profile, time); fragment.append(row);
+    append(row, profile, open, time); fragment.append(row);
   }
   container.replaceChildren(fragment);
 }
@@ -1574,10 +1574,6 @@ function renderNotificationRequests() {
   list.replaceChildren(...(state.incomingRequests.length
     ? state.incomingRequests.map((user) => friendCard(user, 'incoming'))
     : [emptyState('bell', 'Пока тихо', 'Новых уведомлений пока нет.', '', '')]));
-  const subtitle = document.querySelector('.modal-root .modal > p');
-  if (state.modal?.type === 'notifications' && subtitle) subtitle.textContent = state.incomingRequests.length
-    ? `${incomingFriendRequestCountLabel(state.incomingRequests.length)}.`
-    : 'Новых уведомлений пока нет. Когда появится активность, вы увидите её здесь.';
 }
 async function openIncomingRequestsModal() {
   try { await loadIncomingRequests(); } catch (error) { toast(error.message || 'Не удалось загрузить заявки.'); }
@@ -2636,7 +2632,7 @@ async function logout() {
 async function openNotificationModal() {
   try { await loadIncomingRequests(); } catch (error) { toast(error.message || 'Не удалось загрузить уведомления.'); }
   const count = state.incomingRequests.length;
-  const { modal, body } = createModal('Уведомления', count ? `${incomingFriendRequestCountLabel(count)}.` : 'Новых уведомлений пока нет. Когда появится активность, вы увидите её здесь.'); modal.classList.add('notifications-modal');
+  const { modal, body } = createModal('Уведомления'); modal.classList.add('notifications-modal');
   const list = el('div', 'incoming-request-list'); list.dataset.role = 'notification-requests'; body.append(list);
   if (count) body.append(actionButton('Открыть все заявки', 'view-incoming-requests', 'users', 'secondary-button'));
   state.modal.type = 'notifications'; renderNotificationRequests();
