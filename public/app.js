@@ -131,7 +131,7 @@ function verifiedNameBadge() {
   const badge = el('span', 'pulse-verified-badge');
   badge.title = 'Значок первых 100 пользователей Пульса';
   badge.setAttribute('role', 'img'); badge.setAttribute('aria-label', 'Значок первых 100 пользователей Пульса');
-  badge.append(svgIcon('pulse', 13));
+  badge.append(svgIcon('pulse', 12));
   return badge;
 }
 function appendFullName(parent, user) {
@@ -161,11 +161,10 @@ function messageDeliveryState(message) {
 }
 function messageStatusIndicator(status) {
   if (!status) return null;
-  const labels = { failed: 'Не отправлено', sent: 'Отправлено, ожидает доставки', delivered: 'Доставлено, не прочитано', read: 'Прочитано' };
+  const labels = { failed: 'Не отправлено', sent: 'Отправлено', delivered: 'Доставлено', read: 'Прочитано' };
   const indicator = el('span', `message-state message-state--${status}`);
-  indicator.title = labels[status] || '';
   indicator.setAttribute('role', 'img'); indicator.setAttribute('aria-label', labels[status] || 'Статус сообщения');
-  indicator.append(status === 'failed' ? document.createTextNode('!') : svgIcon(status === 'sent' ? 'check' : 'doubleCheck', 16));
+  indicator.append(status === 'failed' ? document.createTextNode('!') : svgIcon(status === 'delivered' || status === 'read' ? 'doubleCheck' : 'check', 16));
   return indicator;
 }
 function messagePreview(payload) {
@@ -1390,22 +1389,29 @@ function renderMessage(message) {
   if (!outgoing) append(row, el('span', 'message-avatar', null));
   if (!outgoing) row.firstElementChild.replaceWith(avatar(peer, 'small'));
   const wrap = el('div', 'message-bubble-wrap');
-  if (message.decryptFailed) wrap.append(el('div', 'message-bubble', 'Не удалось расшифровать сообщение на этом устройстве.'));
-  else {
-    const payload = message.payload || {};
-    if (payload.type === 'image' && message.mediaSrc) {
-      const img = el('img', 'message-attachment'); img.src = message.mediaSrc; img.alt = payload.attachment?.name || 'Зашифрованное изображение'; img.loading = 'lazy'; wrap.append(img);
-      if (payload.text) wrap.append(el('div', 'message-bubble', payload.text));
-    } else if (payload.type === 'audio' && message.mediaSrc) {
-      const audio = el('audio', 'message-audio'); audio.controls = true; audio.preload = 'metadata'; audio.src = message.mediaSrc; wrap.append(audio);
-    } else wrap.append(el('div', 'message-bubble', payload.text || 'Вложение'));
-  }
   const meta = el('div', 'message-meta'); meta.append(el('time', '', shortTime(message.createdAt)));
   if (outgoing) {
     const status = messageDeliveryState(message);
     if (status) meta.append(messageStatusIndicator(status));
   }
-  wrap.append(meta); row.append(wrap); return row;
+  if (message.decryptFailed) {
+    const bubble = el('div', 'message-bubble', 'Не удалось расшифровать сообщение на этом устройстве.');
+    bubble.append(meta); wrap.append(bubble);
+  } else {
+    const payload = message.payload || {};
+    if (payload.type === 'image' && message.mediaSrc) {
+      const img = el('img', 'message-attachment'); img.src = message.mediaSrc; img.alt = payload.attachment?.name || 'Зашифрованное изображение'; img.loading = 'lazy'; wrap.append(img);
+      if (payload.text) {
+        const caption = el('div', 'message-bubble', payload.text); caption.append(meta); wrap.append(caption);
+      } else wrap.append(meta);
+    } else if (payload.type === 'audio' && message.mediaSrc) {
+      const audio = el('audio', 'message-audio'); audio.controls = true; audio.preload = 'metadata'; audio.src = message.mediaSrc; wrap.append(audio, meta);
+    } else {
+      const bubble = el('div', 'message-bubble', payload.text || 'Вложение');
+      bubble.append(meta); wrap.append(bubble);
+    }
+  }
+  row.append(wrap); return row;
 }
 function applyMessageReceipt(peerId, receipt, mode) {
   const messageIds = new Set(receipt?.messageIds || []);

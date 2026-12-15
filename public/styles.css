@@ -94,9 +94,9 @@ button:disabled { opacity:.48; cursor:not-allowed; }
 .notification-button.has-notifications { color:#69d8d5; }
 .profile-trigger { min-width:0; max-width:100%; display:flex; align-items:center; gap:9px; padding:0; border:0; color:inherit; background:transparent; text-align:left; cursor:pointer; }
 .profile-trigger-copy { min-width:0; max-width:clamp(170px,24vw,340px); overflow:visible; color:#8795aa; font-size:10px; line-height:1.25; }
-.profile-trigger-copy strong { display:block; overflow:visible; color:#e6edf7; font-size:11px; font-weight:630; line-height:1.15; white-space:normal; }
+.profile-trigger-copy strong { min-width:0; display:flex; align-items:center; gap:4px; overflow:visible; color:#e6edf7; font-size:11px; font-weight:630; line-height:1.15; white-space:normal; }
 .profile-trigger-copy .verified-name-text { min-width:0; overflow:visible; overflow-wrap:anywhere; }
-.profile-trigger-copy .pulse-verified-badge { margin-left:4px; }
+.profile-trigger-copy .pulse-verified-badge { margin-left:0; vertical-align:middle; }
 .profile-trigger-copy>small { display:block; margin-top:2px; overflow:hidden; color:#8795aa; font-size:9px; line-height:1.15; text-overflow:clip; white-space:nowrap; }
 .avatar { width:42px; height:42px; aspect-ratio:1/1; flex:0 0 auto; display:grid; place-items:center; overflow:hidden; border:1px solid rgba(192,218,255,.19); border-radius:50%; color:#dfeaff; background:linear-gradient(145deg,#315586,#1b2a43); box-shadow:inset 0 0 0 1px rgba(255,255,255,.04); object-fit:cover; }
 .avatar img { width:100%; height:100%; aspect-ratio:1/1; object-fit:cover; border-radius:50%; }
@@ -227,7 +227,7 @@ button:disabled { opacity:.48; cursor:not-allowed; }
 .message-state svg { display:block; }
 .message-state--failed { color:#ff5b70; font-size:17px; font-weight:750; transform:translateY(-1px); }
 .message-state--sent { color:#748399; }
-.message-state--delivered { color:#9aa7b7; }
+.message-state--delivered { color:#f3f6fb; }
 .message-state--read { color:#57b8ff; }
 .unread-badge { min-width:18px; height:18px; display:grid; place-items:center; padding:0 5px; border-radius:99px; color:white; background:#286ee8; font-size:9px; }
 .conversation { display:flex; flex-direction:column; }
@@ -244,6 +244,8 @@ button:disabled { opacity:.48; cursor:not-allowed; }
 .message-bubble { padding:9px 12px; border:1px solid rgba(255,255,255,.065); border-radius:14px 14px 14px 5px; color:#e9eef6; background:linear-gradient(145deg,rgba(42,50,67,.96),rgba(31,39,54,.95)); font-size:12px; line-height:1.48; white-space:pre-wrap; overflow-wrap:anywhere; }
 .message-row.outgoing .message-bubble { border-color:rgba(58,136,255,.3); border-radius:14px 14px 5px 14px; color:white; background:linear-gradient(145deg,#176eea,#0e5fd6); }
 .message-meta { display:flex; align-items:center; gap:5px; margin:3px 5px 0; color:#77869b; font-size:9px; }.message-row.outgoing .message-meta { justify-content:flex-end; }
+.message-bubble .message-meta { justify-content:flex-end; margin:4px 0 0; }
+.message-row.outgoing .message-bubble .message-meta { color:rgba(237,242,250,.72); }
 .message-attachment { max-width:100%; max-height:380px; display:block; border-radius:12px; object-fit:contain; background:#101722; }
 .message-audio { max-width:min(100%,400px); display:block; }
 .message-compose-wrap { padding:10px 12px 13px; border-top:1px solid var(--border-soft); background:rgba(10,14,22,.48); }
@@ -411,8 +413,8 @@ button:disabled { opacity:.48; cursor:not-allowed; }
 }
 
 /* Server-assigned Pulse marker follows the user's surname. */
-.pulse-verified-badge { width:21px; height:21px; flex:0 0 21px; display:inline-flex; align-items:center; justify-content:center; margin-left:5px; border:1px solid rgba(89,151,231,.48); border-radius:50%; color:#5de4f0; background:linear-gradient(145deg,#17345d,#102644); box-shadow:inset 0 1px 0 rgba(210,231,255,.1),0 0 8px rgba(33,113,207,.22); vertical-align:-.28em; }
-.pulse-verified-badge svg { width:15px; height:15px; display:block; }
+.pulse-verified-badge { width:19px; height:19px; flex:0 0 19px; display:inline-flex; align-items:center; justify-content:center; margin-left:5px; border:1px solid rgba(89,151,231,.48); border-radius:50%; color:#5de4f0; background:linear-gradient(145deg,#17345d,#102644); box-shadow:inset 0 1px 0 rgba(210,231,255,.1),0 0 8px rgba(33,113,207,.22); vertical-align:middle; }
+.pulse-verified-badge svg { width:13px; height:13px; display:block; }
 .verified-name-text { min-width:0; }
 .friend-card-info strong { display:flex; align-items:center; gap:5px; overflow:visible; }
 .friend-card-info .verified-name-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
