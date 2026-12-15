@@ -69,6 +69,7 @@ function normalizeLogin(value) {
   return String(value || '').trim().toLocaleLowerCase('en-US');
 }
 
+const NAME_PART_LIMIT = 32;
 const PROFILE_FIELD_LIMITS = Object.freeze({
   bio: 600, city: 100, birthDate: 10, school: 160, education: 160, work: 160, interests: 240, status: 50
 });
@@ -155,9 +156,18 @@ function validateRegistration(input = {}) {
   if (Object.hasOwn(input, 'firstName') || Object.hasOwn(input, 'lastName')) {
     const firstName = typeof input.firstName === 'string' ? input.firstName.trim().replace(/\s+/g, ' ') : '';
     const lastName = typeof input.lastName === 'string' ? input.lastName.trim().replace(/\s+/g, ' ') : '';
-    if (!firstName || !lastName || firstName.length > 40 || lastName.length > 40) throw new Error('Укажите имя и фамилию отдельно.');
+    if (!firstName || !lastName) throw new Error('Укажите имя и фамилию отдельно.');
+    if (firstName.length > NAME_PART_LIMIT || lastName.length > NAME_PART_LIMIT) {
+      throw new Error(`Имя и фамилия должны содержать не более ${NAME_PART_LIMIT} символов каждое.`);
+    }
     fullName = `${firstName} ${lastName}`;
-  } else fullName = String(input.fullName || '').trim().replace(/\s+/g, ' ');
+  } else {
+    fullName = String(input.fullName || '').trim().replace(/\s+/g, ' ');
+    const [firstName = '', ...lastNameParts] = fullName.split(' ');
+    if (firstName.length > NAME_PART_LIMIT || lastNameParts.join(' ').length > NAME_PART_LIMIT) {
+      throw new Error(`Имя и фамилия должны содержать не более ${NAME_PART_LIMIT} символов каждое.`);
+    }
+  }
   const username = String(input.username || '').trim().replace(/^@/, '').toLocaleLowerCase('en-US');
   const login = normalizeLogin(input.login);
   const password = String(input.password || '');

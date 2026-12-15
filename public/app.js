@@ -35,6 +35,7 @@ const icons = {
   headphones: [['path', { d: 'M3 14v-3a9 9 0 0 1 18 0v3' }], ['path', { d: 'M5 14h1a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2Zm14 0h-1a2 2 0 0 0-2 2v3a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2Z' }]],
   clock: [['circle', { cx: '12', cy: '12', r: '10' }], ['path', { d: 'M12 6v6l4 2' }]],
   check: [['path', { d: 'm5 12 4 4L19 6' }]],
+  doubleCheck: [['path', { d: 'm18 6-8 8-4-4' }], ['path', { d: 'm22 10-8 8-4-4' }]],
   more: [['circle', { cx: '5', cy: '12', r: '1' }], ['circle', { cx: '12', cy: '12', r: '1' }], ['circle', { cx: '19', cy: '12', r: '1' }]],
   closeCircle: [['circle', { cx: '12', cy: '12', r: '10' }], ['path', { d: 'm15 9-6 6m0-6 6 6' }]],
   copy: [['rect', { x: '8', y: '8', width: '13', height: '13', rx: '2' }], ['path', { d: 'M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3' }]],
@@ -136,7 +137,7 @@ function verifiedNameBadge() {
 function appendFullName(parent, user) {
   const fullName = typeof user === 'string' ? user : String(user?.fullName || user?.ownerName || user?.username || '');
   const pulseVerified = typeof user === 'object' && Boolean(user?.pulseVerified ?? user?.ownerVerified);
-  parent.append(document.createTextNode(fullName));
+  parent.append(el('span', 'verified-name-text', fullName));
   if (pulseVerified) parent.append(verifiedNameBadge());
   return parent;
 }
@@ -156,15 +157,15 @@ function messageDeliveryState(message) {
   if (message?.failed) return 'failed';
   if (message?.readAt) return 'read';
   if (message?.deliveredAt) return 'delivered';
-  return '';
+  return 'sent';
 }
 function messageStatusIndicator(status) {
   if (!status) return null;
-  const labels = { failed: 'Не отправлено', delivered: 'Доставлено, не прочитано', read: 'Прочитано' };
+  const labels = { failed: 'Не отправлено', sent: 'Отправлено, ожидает доставки', delivered: 'Доставлено, не прочитано', read: 'Прочитано' };
   const indicator = el('span', `message-state message-state--${status}`);
   indicator.title = labels[status] || '';
   indicator.setAttribute('role', 'img'); indicator.setAttribute('aria-label', labels[status] || 'Статус сообщения');
-  indicator.append(status === 'failed' ? document.createTextNode('—') : svgIcon('pulse', 15));
+  indicator.append(status === 'failed' ? document.createTextNode('!') : svgIcon(status === 'sent' ? 'check' : 'doubleCheck', 16));
   return indicator;
 }
 function messagePreview(payload) {
@@ -472,8 +473,8 @@ function showAuth({ mode = 'login', hasAccounts = true, unlock = false, prefillL
   if (mode === 'register' && !unlock) {
     form.classList.add('auth-register-form');
     const row = el('div', 'auth-grid auth-account-grid');
-    const firstName = textInput('firstName', 'Имя'); firstName.autocomplete = 'given-name'; firstName.required = true; firstName.maxLength = 40;
-    const lastName = textInput('lastName', 'Фамилия'); lastName.autocomplete = 'family-name'; lastName.required = true; lastName.maxLength = 40;
+    const firstName = textInput('firstName', 'Имя · до 32 символов'); firstName.autocomplete = 'given-name'; firstName.required = true; firstName.maxLength = 32;
+    const lastName = textInput('lastName', 'Фамилия · до 32 символов'); lastName.autocomplete = 'family-name'; lastName.required = true; lastName.maxLength = 32;
     const username = textInput('username', 'Имя в Пульсе'); username.autocomplete = 'username'; username.required = true; username.minLength = 3; username.maxLength = 24;
     const login = textInput('login', 'Email или логин'); login.autocomplete = 'email'; login.required = true; login.maxLength = 254;
     const password = textInput('password', 'Не менее 10 символов', 'password'); password.autocomplete = 'new-password'; password.required = true; password.minLength = 10; password.maxLength = 128; password.dataset.role = 'password-strength';
@@ -667,7 +668,7 @@ function buildHeader() {
   const notifications = iconButton('notifications', 'bell', 'Уведомления'); notifications.classList.add('notification-button'); notifications.setAttribute('aria-haspopup', 'dialog');
   const notificationCount = el('span', 'notification-count'); notificationCount.dataset.role = 'notifications-count'; notificationCount.hidden = true; notifications.append(notificationCount);
   const profile = el('button', 'profile-trigger'); profile.type = 'button'; profile.dataset.action = 'navigate'; profile.dataset.page = 'profile';
-  append(profile, avatar(state.user, 'small'), (() => { const copy = el('span', 'profile-trigger-copy'); append(copy, fullNameElement('strong', '', state.user), `@${state.user.username}`); return copy; })());
+  append(profile, avatar(state.user, 'small'), (() => { const copy = el('span', 'profile-trigger-copy'); append(copy, fullNameElement('strong', '', state.user), el('small', '', `@${state.user.username}`)); return copy; })());
   append(actions, searchLabel, notifications, profile); append(header, brand, actions);
   const nav = el('nav', 'primary-nav'); nav.setAttribute('aria-label', 'Разделы Пульса');
   for (const page of pages.filter((key) => key !== 'profile')) {
@@ -680,7 +681,7 @@ function updateHeaderUser() {
   const header = document.querySelector('.topbar'); if (!header) return;
   const profile = header.querySelector('.profile-trigger'); if (!profile) return;
   profile.replaceChildren(avatar(state.user, 'small'));
-  const copy = el('span', 'profile-trigger-copy'); append(copy, fullNameElement('strong', '', state.user), `@${state.user.username}`); profile.append(copy);
+  const copy = el('span', 'profile-trigger-copy'); append(copy, fullNameElement('strong', '', state.user), el('small', '', `@${state.user.username}`)); profile.append(copy);
 }
 function buildPage(name) {
   const title = labels[name];
@@ -1675,6 +1676,7 @@ async function ensureFriendsLoaded() {
 function renderFriendSections() {
   const friends = state.pageParts.friends?.confirmedFriends;
   if (!friends) return;
+  friends.classList.toggle('is-single', state.friends.length <= 1);
   const friendsFragment = document.createDocumentFragment();
   if (state.friends.length) for (const user of state.friends) friendsFragment.append(friendCard(user, 'friend'));
   else friendsFragment.append(emptyState('users', 'Пока нет друзей', 'Когда вы подтвердите заявку, друзья появятся в этом списке.', 'Найти людей', 'toggle-friend-finder'));
@@ -1711,6 +1713,7 @@ async function openIncomingRequestsModal() {
 }
 function renderPeople() {
   const container = state.pageParts.friends?.peopleResults; if (!container) return;
+  container.classList.toggle('is-single', state.users.length <= 1);
   if (!state.users.length) {
     const query = state.usersQuery || describePeopleFilters(readPeopleFilters()) || searchValue();
     container.replaceChildren(emptyState(

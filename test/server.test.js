@@ -345,19 +345,30 @@ test('global search covers people, posts, music and clips without leaking privat
   assert.deepEqual(empty.payload.results, { people: [], posts: [], music: [], clips: [] });
 });
 
-test('registration requires city and valid birth date', async (t) => {
+test('registration validates required profile fields and 32-character name limits', async (t) => {
   const { request } = await createTestApplication(t);
   for (const body of [
     { ...registration('Город пропущен', 'no_city', 'no-city@example.test', 81), city: '' },
     { ...registration('Дата пропущена', 'no_birth', 'no-birth@example.test', 82), birthDate: '' },
     { ...registration('Дата некорректна', 'bad_birth', 'bad-birth@example.test', 83), birthDate: '1992-02-30' },
-    { ...registration('Пол пропущен', 'no_gender', 'no-gender@example.test', 85), gender: '' }
+    { ...registration('Пол пропущен', 'no_gender', 'no-gender@example.test', 85), gender: '' },
+    { ...registration('Имя превышает лимит', 'long_first', 'long-first@example.test', 86), firstName: 'А'.repeat(33), lastName: 'Петрова' },
+    { ...registration('Фамилия превышает лимит', 'long_last', 'long-last@example.test', 87), firstName: 'Анна', lastName: 'Б'.repeat(33) },
+    registration(`${'А'.repeat(33)} Петрова`, 'legacy_long_name', 'legacy-long@example.test', 88)
   ]) {
     const response = await request('/api/auth/register', { method: 'POST', body });
     assert.equal(response.response.status, 400);
     assert.equal(response.payload.error.code, 'INVALID_REGISTRATION');
-    assert.match(response.payload.error.message, /город|дату рождения|пол/i);
+    assert.match(response.payload.error.message, /город|дату рождения|пол|имя|фамилия/i);
   }
+  const nameBoundary = await request('/api/auth/register', {
+    method: 'POST', body: {
+      ...registration('Граничное Имя', 'name_boundary', 'name-boundary@example.test', 89),
+      firstName: 'А'.repeat(32), lastName: 'Б'.repeat(32)
+    }
+  });
+  assert.equal(nameBoundary.response.status, 201);
+  assert.equal(nameBoundary.payload.user.fullName, `${'А'.repeat(32)} ${'Б'.repeat(32)}`);
   const valid = await request('/api/auth/register', {
     method: 'POST', body: registration('Анна Обязательная', 'anna_required', 'anna-required@example.test', 84)
   });
