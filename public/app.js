@@ -44,15 +44,17 @@ const icons = {
 };
 
 const FRIEND_FILTERS = [
-  ['firstName', 'Имя', 'Например, Мария'],
-  ['lastName', 'Фамилия', 'Например, Иванова'],
+  ['firstName', 'Имя', 'Имя'],
+  ['lastName', 'Фамилия', 'Фамилия'],
   ['username', '@username', 'Например, @maria_k'],
-  ['city', 'Город', 'Ростов или Ростов-на-Дону'],
+  ['city', 'Город', 'Город'],
   ['gender', 'Пол', 'Любой пол'],
   ['school', 'Школа', 'Название или сокращение'],
   ['education', 'Учёба', 'Вуз, колледж или филиал'],
   ['work', 'Работа', 'Компания или должность']
 ];
+const MUSIC_FILTERS = [['mine', 'Моя музыка'], ['friends', 'Музыка друзей'], ['others', 'Другие пользователи']];
+const CLIP_FILTERS = [['mine', 'Мои клипы'], ['friends', 'Клипы друзей'], ['others', 'Другие пользователи']];
 
 const SEARCH_CATEGORIES = [
   { key: 'people', label: 'Люди', page: 'friends', icon: 'users' },
@@ -64,10 +66,10 @@ const SEARCH_CATEGORIES = [
 const state = {
   user: null, privateKey: null, keyBackup: null, hasAccounts: true, authMode: 'login', unlockMode: false,
   pages: {}, activePage: 'chats', currentPeer: null, chatList: [], chatSearch: '', users: [], usersQuery: '', globalSearchTimer: null, peopleSearchTimer: null,
-  friends: [], incomingRequests: [], friendsFinderOpen: false, peopleLoadToken: 0, friendPollTimer: null, incomingLoadToken: 0,
+  friends: [], friendsLoaded: false, friendDataPromise: null, incomingRequests: [], friendsFinderOpen: false, peopleLoadToken: 0, friendPollTimer: null, incomingLoadToken: 0,
   referenceData: { cities: [], institutions: [] }, referenceDataPromise: null,
-  posts: [], profilePosts: [], profileTracks: [], profileClips: [], viewedProfile: null, viewingProfileId: null,
-  tracks: [], clips: [], activeMessages: [], pendingMessageIds: new Set(), expandedPostId: null, chatLoadToken: 0,
+  posts: [], profilePosts: [], viewedProfile: null, viewingProfileId: null,
+  tracks: [], clips: [], musicFilter: 'mine', clipsFilter: 'mine', activeMessages: [], pendingMessageIds: new Set(), expandedPostId: null, chatLoadToken: 0,
   globalSearchResults: null, globalSearchToken: 0, globalSearchQuery: '', globalSearchLoadingQuery: '',
   feedFilter: 'all', settings: null, blockedUsers: [], sessions: [], notificationAudioContext: null,
   modal: null, socket: null, audio: null, playingTrack: null, recording: null,
@@ -406,15 +408,9 @@ function authLogo() {
 }
 function showAuth({ mode = 'login', hasAccounts = true, unlock = false, prefillLogin = '', error = '' } = {}) {
   state.authMode = mode; state.hasAccounts = hasAccounts; state.unlockMode = unlock; state.authError = error; state.prefillLogin = prefillLogin;
-  document.title = 'ПУЛЬС — ближе к людям'; document.body.classList.remove('pulse-fixed-layout', 'pulse-feed-layout');
+  document.title = 'ПУЛЬС — ближе к людям'; document.body.classList.remove('pulse-fixed-layout');
   root.replaceChildren();
   const shell = el('main', 'auth-shell'); shell.append(el('div', 'auth-backdrop'));
-  for (const side of ['left', 'right']) {
-    const ecg = document.createElementNS(SVG_NS, 'svg'); ecg.setAttribute('class', `auth-ecg auth-ecg-${side}`); ecg.setAttribute('viewBox', '0 0 360 100'); ecg.setAttribute('preserveAspectRatio', 'none'); ecg.setAttribute('aria-hidden', 'true');
-    const ecgPath = 'M0 52 H60 L76 52 L89 45 L101 61 L117 15 L132 84 L150 52 H360';
-    for (const className of ['auth-ecg-base', 'auth-ecg-runner']) { const path = document.createElementNS(SVG_NS, 'path'); path.setAttribute('class', className); path.setAttribute('d', ecgPath); path.setAttribute('pathLength', '1000'); ecg.append(path); }
-    shell.append(ecg);
-  }
   const card = el('section', 'auth-card');
   append(card, authLogo());
   const title = el('h1', 'auth-title', unlock ? 'Разблокировать профиль' : (mode === 'register' ? 'Создайте свой Пульс' : 'С возвращением'));
@@ -554,8 +550,21 @@ async function submitAuth(form) {
 /* Application shell and state-driven navigation */
 const pages = ['feed', 'chats', 'friends', 'music', 'clips', 'profile'];
 const labels = { feed: 'Лента', chats: 'Чаты', friends: 'Друзья', music: 'Музыка', clips: 'Клипы', profile: 'Профиль' };
+function createPulseEcgLayer() {
+  const layer = el('div', 'pulse-ecg-layer'); layer.setAttribute('aria-hidden', 'true');
+  const pathData = 'M0 52 H60 L76 52 L89 45 L101 61 L117 15 L132 84 L150 52 H360';
+  for (const side of ['left', 'right']) {
+    const svg = document.createElementNS(SVG_NS, 'svg'); svg.setAttribute('class', `pulse-ecg-trace pulse-ecg-${side}`);
+    svg.setAttribute('viewBox', '0 0 360 100'); svg.setAttribute('preserveAspectRatio', 'none');
+    for (const className of ['pulse-ecg-base', 'pulse-ecg-runner']) {
+      const path = document.createElementNS(SVG_NS, 'path'); path.setAttribute('class', className); path.setAttribute('d', pathData); path.setAttribute('pathLength', '1000'); svg.append(path);
+    }
+    layer.append(svg);
+  }
+  return layer;
+}
 function showDeactivatedAccount() {
-  document.title = 'Аккаунт деактивирован — ПУЛЬС'; document.body.classList.remove('pulse-fixed-layout', 'pulse-feed-layout');
+  document.title = 'Аккаунт деактивирован — ПУЛЬС'; document.body.classList.remove('pulse-fixed-layout');
   root.replaceChildren(); const shell = el('main', 'auth-shell'); const card = el('section', 'auth-card deactivated-card');
   append(card, authLogo(), el('h1', 'auth-title', 'Аккаунт деактивирован'), el('p', 'auth-subtitle', 'Профиль скрыт от других людей. Вы можете восстановить его или выйти из аккаунта.'));
   const actions = el('div', 'deactivated-actions'); actions.append(actionButton('Восстановить аккаунт', 'reactivate-account', 'check', 'primary-button'), actionButton('Выйти', 'logout', 'logout', 'secondary-button'));
@@ -585,7 +594,7 @@ async function mountApplication() {
   const dock = buildPlayerDock(); header.append(dock);
   const modalRoot = el('div', 'modal-root'); modalRoot.setAttribute('aria-live', 'polite');
   const toastLayer = el('div', 'toast-layer'); toastLayer.setAttribute('aria-live', 'polite');
-  append(shell, header, main, modalRoot, toastLayer); root.append(shell); enhanceAutocomplete(root);
+  append(shell, header, main, modalRoot, toastLayer); root.append(createPulseEcgLayer(), shell); enhanceAutocomplete(root);
   setupAudioDock(dock);
   updateHeaderUser();
   switchPage(state.activePage, false);
@@ -644,8 +653,7 @@ function buildPage(name) {
 function switchPage(name, load = true) {
   if (!state.pages?.[name]) return;
   state.activePage = name;
-  document.body.classList.toggle('pulse-fixed-layout', name !== 'feed');
-  document.body.classList.toggle('pulse-feed-layout', name === 'feed');
+  document.body.classList.add('pulse-fixed-layout');
   const viewedUser = name === 'profile' ? state.viewedProfile?.user : null;
   document.title = viewedUser ? `${viewedUser.fullName} — ПУЛЬС` : `${labels[name]} — ПУЛЬС`;
   for (const [pageName, page] of Object.entries(state.pages)) page.hidden = pageName !== name;
@@ -1189,13 +1197,13 @@ function renderChatList() {
   const fragment = document.createDocumentFragment();
   for (const chat of visible) {
     const row = el('div', `chat-list-row ${state.currentPeer?.id === chat.peer.id ? 'active' : ''}`);
-    const profile = el('button', 'chat-peer-profile'); profile.type = 'button'; profile.dataset.action = 'open-user-profile'; profile.dataset.id = chat.peer.id; profile.setAttribute('aria-label', `Открыть профиль ${chat.peer.fullName}`);
-    const profileCopy = el('span', 'chat-peer-profile-copy'); append(profileCopy, el('strong', '', chat.peer.fullName), el('small', '', `@${chat.peer.username}`));
-    append(profile, avatar(chat.peer, ''), profileCopy);
     const open = el('button', 'chat-list-open'); open.type = 'button'; open.dataset.action = 'open-peer'; open.dataset.id = chat.peer.id; open.setAttribute('aria-label', `Открыть диалог с ${chat.peer.fullName}`);
-    const top = el('span', 'chat-row-top'); top.append(el('time', '', shortTime(chat.lastMessage.createdAt)));
-    const bottom = el('span', 'chat-row-bottom'); bottom.append(el('span', '', chat.preview));
-    append(open, top, bottom); append(row, profile, open); fragment.append(row);
+    const copy = el('span', 'chat-list-copy');
+    append(copy, el('strong', '', chat.peer.fullName), el('small', '', `@${chat.peer.username}`), el('span', 'chat-row-preview', chat.preview)); open.append(copy);
+    const profile = el('button', 'chat-peer-profile'); profile.type = 'button'; profile.dataset.action = 'open-user-profile'; profile.dataset.id = chat.peer.id; profile.setAttribute('aria-label', `Открыть профиль ${chat.peer.fullName}`);
+    profile.append(avatar(chat.peer, ''));
+    const time = el('time', 'chat-row-time', shortTime(chat.lastMessage.createdAt)); time.dateTime = new Date(chat.lastMessage.createdAt).toISOString();
+    append(row, open, profile, time); fragment.append(row);
   }
   container.replaceChildren(fragment);
 }
@@ -1422,6 +1430,8 @@ function buildFriendsPage(base) {
       if (key === 'education') input.dataset.autocomplete = 'education';
     }
     input.dataset.role = 'friends-filter'; input.dataset.filter = key; input.setAttribute('aria-label', `Фильтр: ${labelText}`);
+    input.title = placeholder;
+    if (['username', 'school', 'education', 'work'].includes(key)) { field.classList.add('friend-filter-tooltip'); field.dataset.tooltip = placeholder; }
     field.append(input); filters.append(field);
   }
   const filterActions = el('div', 'friends-filter-actions');
@@ -1451,9 +1461,11 @@ async function loadPeople(criteria = readPeopleFilters()) {
     let users = collection.users || [];
     if (params.size) ({ users } = await api(`/api/users?${params.toString()}`));
     if (loadToken !== state.peopleLoadToken) return;
-    state.friends = collection.friends || []; state.incomingLoadToken++; state.incomingRequests = collection.incomingRequests || [];
+    state.friends = collection.friends || []; state.friendsLoaded = true; state.incomingLoadToken++; state.incomingRequests = collection.incomingRequests || [];
     state.users = users || [];
     syncIncomingRequestBadges(); renderNotificationRequests();
+    if (state.activePage === 'music') renderTracks();
+    if (state.activePage === 'clips') renderClips();
     clearPageError('friends');
     state.usersQuery = queryLabel; renderFriendSections(); renderPeople();
   } catch (error) {
@@ -1462,7 +1474,8 @@ async function loadPeople(criteria = readPeopleFilters()) {
   }
 }
 function friendCard(user, section = 'directory') {
-  const card = el('article', `glass-card friend-card ${section === 'directory' ? 'friend-card-compact' : ''}`);
+  const incoming = section === 'incoming';
+  const card = el('article', `glass-card friend-card ${section === 'directory' ? 'friend-card-compact' : ''}${incoming ? ' friend-card-request' : ''}`);
   card.dataset.action = 'open-user-profile'; card.dataset.id = user.id; card.tabIndex = 0; card.setAttribute('aria-label', `Открыть профиль ${user.fullName}`);
   const head = el('div', 'friend-card-head'); const info = el('div', 'friend-card-info');
   append(info, el('strong', '', user.fullName), el('span', '', `@${user.username}`)); append(head, avatar(user, 'small'), info);
@@ -1470,14 +1483,14 @@ function friendCard(user, section = 'directory') {
   append(status, el('i', 'online-dot-small'), user.online ? 'в сети' : (user.status || 'на связи'));
   const details = el('div', 'friend-card-details');
   for (const [icon, value] of [['pin', user.city], ['graduation', user.school], ['graduation', user.education], ['briefcase', user.work]]) {
-    if (!value) continue;
+    if (!value || (incoming && icon !== 'pin')) continue;
     const fact = el('span'); append(fact, svgIcon(icon, 13), value); details.append(fact);
   }
   const actions = el('div', 'friend-card-actions');
   const button = (label, action, className = 'secondary-button', icon = null) => {
     const item = actionButton(label, action, icon, className); item.dataset.id = user.id; return item;
   };
-  if (section === 'incoming') {
+  if (incoming) {
     actions.append(button('Принять заявку', 'accept-friend-request', 'primary-button'), button('Отклонить', 'decline-friend-request', 'quiet-button'));
   } else if (section === 'friend') {
     const message = button(user.canMessage ? 'Написать' : 'Сообщения закрыты', user.canMessage ? 'open-peer' : 'noop', user.canMessage ? 'primary-button' : 'secondary-button', 'message');
@@ -1493,7 +1506,11 @@ function friendCard(user, section = 'directory') {
       actions.append(button('Принять', 'accept-friend-request', 'primary-button'), button('Отклонить', 'decline-friend-request', 'quiet-button'));
     } else actions.append(button('Добавить в друзья', 'send-friend-request', 'primary-button', 'plus'));
   }
-  append(card, head, status, details, actions); return card;
+  if (incoming) {
+    const metadata = el('div', 'friend-request-meta'); metadata.append(status); if (details.firstElementChild) metadata.append(details.firstElementChild);
+    append(card, head, metadata, actions);
+  } else append(card, head, status, details, actions);
+  return card;
 }
 function syncIncomingRequestBadges() {
   const count = state.incomingRequests.length;
@@ -1508,12 +1525,24 @@ function syncIncomingRequestBadges() {
   notificationButton?.setAttribute('aria-label', count ? `Уведомления, входящих заявок: ${count}` : 'Уведомления');
 }
 async function loadIncomingRequests() {
-  const token = ++state.incomingLoadToken;
-  const collection = await api('/api/friends');
-  if (token !== state.incomingLoadToken) return;
-  state.incomingRequests = collection.incomingRequests || [];
-  syncIncomingRequestBadges(); renderIncomingRequests(); renderNotificationRequests();
-  return state.incomingRequests;
+  if (state.friendDataPromise) return state.friendDataPromise;
+  const token = ++state.incomingLoadToken; const userId = state.user?.id;
+  const request = api('/api/friends').then((collection) => {
+    if (token !== state.incomingLoadToken || userId !== state.user?.id) return;
+    state.friends = collection.friends || []; state.friendsLoaded = true;
+    state.incomingRequests = collection.incomingRequests || [];
+    syncIncomingRequestBadges(); renderIncomingRequests(); renderNotificationRequests();
+    if (state.activePage === 'music') renderTracks();
+    if (state.activePage === 'clips') renderClips();
+    return state.incomingRequests;
+  }).finally(() => { if (state.friendDataPromise === request) state.friendDataPromise = null; });
+  state.friendDataPromise = request;
+  return request;
+}
+async function ensureFriendsLoaded() {
+  if (state.friendsLoaded) return state.friends;
+  await loadIncomingRequests();
+  return state.friends;
 }
 function renderFriendSections() {
   const friends = state.pageParts.friends?.confirmedFriends;
@@ -1524,6 +1553,13 @@ function renderFriendSections() {
   friends.replaceChildren(friendsFragment);
   syncIncomingRequestBadges(); renderIncomingRequests(); renderNotificationRequests();
 }
+function incomingFriendRequestCountLabel(count) {
+  const remainder10 = count % 10; const remainder100 = count % 100;
+  const phrase = remainder10 === 1 && remainder100 !== 11 ? 'входящая заявка'
+    : remainder10 >= 2 && remainder10 <= 4 && (remainder100 < 12 || remainder100 > 14) ? 'входящие заявки'
+      : 'входящих заявок';
+  return `${count} ${phrase} в друзья`;
+}
 function renderIncomingRequests() {
   const list = document.querySelector('[data-role="incoming-requests-list"]');
   if (list) list.replaceChildren(...(state.incomingRequests.length
@@ -1531,7 +1567,7 @@ function renderIncomingRequests() {
     : [emptyState('users', 'Заявок пока нет', 'Когда кто-нибудь отправит вам заявку, она появится здесь.')]));
   const count = state.incomingRequests.length;
   const subtitle = document.querySelector('.modal-root .modal > p');
-  if (state.modal?.type === 'incoming-requests' && subtitle) subtitle.textContent = `${count} ${count === 1 ? 'заявка' : count < 5 ? 'заявки' : 'заявок'} в друзья.`;
+  if (state.modal?.type === 'incoming-requests' && subtitle) subtitle.textContent = `${incomingFriendRequestCountLabel(count)}.`;
 }
 function renderNotificationRequests() {
   const list = document.querySelector('[data-role="notification-requests"]'); if (!list) return;
@@ -1540,13 +1576,13 @@ function renderNotificationRequests() {
     : [emptyState('bell', 'Пока тихо', 'Новых уведомлений пока нет.', '', '')]));
   const subtitle = document.querySelector('.modal-root .modal > p');
   if (state.modal?.type === 'notifications' && subtitle) subtitle.textContent = state.incomingRequests.length
-    ? `${state.incomingRequests.length} входящих заявок в друзья.`
+    ? `${incomingFriendRequestCountLabel(state.incomingRequests.length)}.`
     : 'Новых уведомлений пока нет. Когда появится активность, вы увидите её здесь.';
 }
 async function openIncomingRequestsModal() {
   try { await loadIncomingRequests(); } catch (error) { toast(error.message || 'Не удалось загрузить заявки.'); }
   const count = state.incomingRequests.length;
-  const { body } = createModal('Входящие заявки', `${count} ${count === 1 ? 'заявка' : count < 5 ? 'заявки' : 'заявок'} в друзья.`);
+  const { body, modal } = createModal('Входящие заявки', `${incomingFriendRequestCountLabel(count)}.`); modal.classList.add('incoming-requests-modal');
   const list = el('div', 'incoming-request-list'); list.dataset.role = 'incoming-requests-list'; body.append(list); state.modal.type = 'incoming-requests'; renderIncomingRequests();
 }
 function renderPeople() {
@@ -1566,22 +1602,42 @@ function renderPeople() {
 }
 
 /* Music library */
+function createMediaFilterBar(filters, action, accessibleLabel, selected) {
+  const bar = el('div', 'media-filter-bar'); bar.setAttribute('role', 'group'); bar.setAttribute('aria-label', accessibleLabel);
+  for (const [key, label] of filters) {
+    const button = el('button', `media-filter${key === selected ? ' active' : ''}`, label);
+    button.type = 'button'; button.dataset.action = action; button.dataset.filter = key;
+    button.setAttribute('aria-pressed', String(key === selected)); bar.append(button);
+  }
+  return bar;
+}
+function syncMediaFilterBar(bar, selected) {
+  for (const button of bar?.querySelectorAll('[data-filter]') || []) {
+    const active = button.dataset.filter === selected; button.classList.toggle('active', active); button.setAttribute('aria-pressed', String(active));
+  }
+}
+function mediaOwnerGroup(ownerId) {
+  if (ownerId === state.user?.id) return 'mine';
+  return state.friends.some((friend) => friend.id === ownerId) ? 'friends' : 'others';
+}
 function buildMusicPage(base) {
   const actions = el('div', 'page-actions');
   const fileInput = el('input'); fileInput.type = 'file'; fileInput.accept = 'audio/mpeg,audio/ogg,audio/wav,audio/webm,audio/mp4'; fileInput.hidden = true; fileInput.dataset.role = 'track-file';
   actions.append(fileInput, actionButton('Загрузить аудио', 'choose-track', 'upload', 'primary-button')); base.header.append(actions);
+  const filters = createMediaFilterBar(MUSIC_FILTERS, 'set-music-filter', 'Фильтр музыки', state.musicFilter);
   const layout = el('div', 'music-layout'); const list = el('div', 'track-list'); list.dataset.role = 'track-list';
-  const aside = el('section', 'glass-card aside-panel'); append(aside, el('h2', '', 'Ваша библиотека'), el('p', '', 'Добавляйте аудио, которым хотите делиться. Файлы сохраняются на сервере, а не в localStorage.'), el('div', 'muted small', 'Поддерживаются MP3, OGG, WAV, WebM и MP4 · до 100 МБ на трек.'));
-  append(layout, list, aside); base.content.append(layout); base.trackList = list;
+  const aside = el('section', 'glass-card aside-panel music-library-panel'); append(aside, el('h2', '', 'Ваша библиотека'), el('p', '', 'Добавляйте аудио, которым хотите делиться. Файлы сохраняются на сервере, а не в localStorage.'), el('div', 'muted small', 'Поддерживаются MP3, OGG, WAV, WebM и MP4 · до 100 МБ на трек.'));
+  append(layout, list, aside); base.content.append(filters, layout); base.trackList = list; base.musicFilterBar = filters;
 }
 async function loadTracks() {
-  const { tracks } = await api('/api/tracks'); clearPageError('music'); state.tracks = tracks || [];
+  const [collection] = await Promise.all([api('/api/tracks'), ensureFriendsLoaded()]);
+  clearPageError('music'); state.tracks = collection.tracks || [];
   const refreshed = state.tracks.find((track) => track.id === state.playingTrack?.id);
   if (refreshed) { state.playingTrack = { ...state.playingTrack, ...refreshed }; updatePlayerDock(state.playingTrack); }
   renderTracks();
 }
 function trackById(trackId) {
-  return state.tracks.find((track) => track.id === trackId) || state.profileTracks.find((track) => track.id === trackId) || null;
+  return state.tracks.find((track) => track.id === trackId) || null;
 }
 function updatePlayerDock(track = state.playingTrack) {
   if (!track) return;
@@ -1596,15 +1652,10 @@ function updatePlayerDock(track = state.playingTrack) {
   }
 }
 function syncTrackPlaybackControls() {
-  for (const button of document.querySelectorAll('[data-action="play-track"],[data-action="play-profile-track"]')) {
-    const track = trackById(button.dataset.id) || (state.playingTrack?.id === button.dataset.id ? state.playingTrack : null);
+  for (const button of document.querySelectorAll('[data-action="play-track"]')) {
     const playing = state.playingTrack?.id === button.dataset.id && state.audio && !state.audio.paused;
-    const profileButton = button.dataset.action === 'play-profile-track';
-    const label = profileButton
-      ? `${playing ? 'Пауза' : 'Воспроизвести'}${track?.title ? `: ${track.title}` : ''}`
-      : (playing ? 'Пауза' : 'Играть');
-    button.replaceChildren(svgIcon(playing ? 'pause' : 'play', profileButton ? 18 : 16));
-    if (!profileButton) button.append(el('span', '', label));
+    const label = playing ? 'Пауза' : 'Играть';
+    button.replaceChildren(svgIcon(playing ? 'pause' : 'play', 16), el('span', '', label));
     button.setAttribute('aria-label', label); button.title = label;
   }
 }
@@ -1620,18 +1671,26 @@ function syncTrackFavoriteControls(trackId) {
 }
 async function toggleTrackFavorite(trackId) {
   const result = await api(`/api/tracks/${encodeURIComponent(trackId)}/favorite`, { method: 'POST', body: {} });
-  for (const track of [...state.tracks, ...state.profileTracks]) if (track.id === trackId) track.favorite = Boolean(result.favorite);
+  for (const track of state.tracks) if (track.id === trackId) track.favorite = Boolean(result.favorite);
   if (state.playingTrack?.id === trackId) state.playingTrack.favorite = Boolean(result.favorite);
   syncTrackFavoriteControls(trackId); updatePlayerDock(state.playingTrack?.id === trackId ? state.playingTrack : undefined);
 }
 function renderTracks() {
   const list = state.pageParts.music?.trackList; if (!list) return;
+  syncMediaFilterBar(state.pageParts.music.musicFilterBar, state.musicFilter);
   const query = searchValue().toLocaleLowerCase('ru-RU');
-  const tracks = state.tracks.filter((track) => !query || `${track.title} ${track.artist || ''} ${track.ownerName || ''}`.toLocaleLowerCase('ru-RU').includes(query));
+  const categoryTracks = state.tracks.filter((track) => mediaOwnerGroup(track.ownerId) === state.musicFilter);
+  const tracks = categoryTracks.filter((track) => !query || `${track.title} ${track.artist || ''} ${track.ownerName || ''}`.toLocaleLowerCase('ru-RU').includes(query));
   if (!tracks.length) {
-    list.replaceChildren(state.tracks.length
-      ? emptyState('search', 'Треки не найдены', 'Измените запрос или очистите поиск.', 'Очистить поиск', 'clear-global-search')
-      : emptyState('music', 'В музыке пока пусто', 'Загрузите первый аудиофайл — он появится в вашей библиотеке.', 'Загрузить трек', 'choose-track'));
+    if (query) {
+      list.replaceChildren(emptyState('search', 'Треки не найдены', 'Измените запрос или очистите поиск.', 'Очистить поиск', 'clear-global-search'));
+    } else if (state.musicFilter === 'mine') {
+      list.replaceChildren(emptyState('music', 'В вашей библиотеке пока пусто', 'Загрузите первый аудиофайл — он появится в вашей библиотеке.', 'Загрузить трек', 'choose-track'));
+    } else if (state.musicFilter === 'friends') {
+      list.replaceChildren(emptyState('music', 'У друзей пока нет музыки', 'Треки друзей, доступные вам по настройкам приватности, появятся здесь.'));
+    } else {
+      list.replaceChildren(emptyState('music', 'Открытой музыки пока нет', 'Здесь появятся треки других пользователей, чьи профили доступны вам.'));
+    }
     return;
   }
   const rows = tracks.map((track) => {
@@ -1645,6 +1704,7 @@ function renderTracks() {
     append(row, cover, copy, play, favorite); return row;
   }); list.replaceChildren(...rows);
 }
+
 function openTrackModal() {
   if (!state.trackDraft) return;
   const { body, form } = createModal('Добавить аудио', 'Укажите название и исполнителя. Трек сохранится в библиотеке — запись в ленте не создаётся.'); form.dataset.form = 'create-track'; state.modal.type = 'create-track';
@@ -1701,17 +1761,29 @@ function playNextTrack() {
 function buildClipsPage(base) {
   const actions = el('div', 'page-actions'); const fileInput = el('input'); fileInput.type = 'file'; fileInput.accept = 'video/mp4,video/webm,video/quicktime'; fileInput.hidden = true; fileInput.dataset.role = 'clip-file';
   actions.append(fileInput, actionButton('Загрузить клип', 'choose-clip', 'upload', 'primary-button')); base.header.append(actions);
-  const list = el('div', 'clip-grid'); list.dataset.role = 'clip-list'; base.content.append(list); base.clipList = list;
+  const filters = createMediaFilterBar(CLIP_FILTERS, 'set-clips-filter', 'Фильтр клипов', state.clipsFilter);
+  const list = el('div', 'clip-grid'); list.dataset.role = 'clip-list'; base.content.append(filters, list); base.clipFilterBar = filters; base.clipList = list;
 }
-async function loadClips() { const { clips } = await api('/api/clips'); clearPageError('clips'); state.clips = clips || []; renderClips(); }
+async function loadClips() {
+  const [collection] = await Promise.all([api('/api/clips'), ensureFriendsLoaded()]);
+  clearPageError('clips'); state.clips = collection.clips || []; renderClips();
+}
 function renderClips() {
   const container = state.pageParts.clips?.clipList; if (!container) return;
+  syncMediaFilterBar(state.pageParts.clips.clipFilterBar, state.clipsFilter);
   const query = searchValue().toLocaleLowerCase('ru-RU');
-  const clips = state.clips.filter((clip) => !query || `${clip.caption || ''} ${clip.author.fullName} @${clip.author.username}`.toLocaleLowerCase('ru-RU').includes(query));
+  const categoryClips = state.clips.filter((clip) => mediaOwnerGroup(clip.author.id) === state.clipsFilter);
+  const clips = categoryClips.filter((clip) => !query || `${clip.caption || ''} ${clip.author.fullName} @${clip.author.username}`.toLocaleLowerCase('ru-RU').includes(query));
   if (!clips.length) {
-    container.replaceChildren(state.clips.length
-      ? emptyState('search', 'Клипы не найдены', 'Измените запрос или очистите поиск.', 'Очистить поиск', 'clear-global-search')
-      : emptyState('video', 'Клипов пока нет', 'Загрузите короткое видео — оно появится здесь для вас и других пользователей.', 'Загрузить клип', 'choose-clip'));
+    if (query) {
+      container.replaceChildren(emptyState('search', 'Клипы не найдены', 'Измените запрос или очистите поиск.', 'Очистить поиск', 'clear-global-search'));
+    } else if (state.clipsFilter === 'mine') {
+      container.replaceChildren(emptyState('video', 'Ваших клипов пока нет', 'Загрузите короткое видео — оно появится в этом разделе.', 'Загрузить клип', 'choose-clip'));
+    } else if (state.clipsFilter === 'friends') {
+      container.replaceChildren(emptyState('video', 'У друзей пока нет клипов', 'Клипы друзей, доступные вам по настройкам приватности, появятся здесь.'));
+    } else {
+      container.replaceChildren(emptyState('video', 'Открытых клипов пока нет', 'Здесь появятся клипы других пользователей, чьи профили доступны вам.'));
+    }
     return;
   }
   const existing = new Map([...container.querySelectorAll('.clip-card[data-clip-id]')].map((card) => [card.dataset.clipId, card]));
@@ -1776,15 +1848,12 @@ async function loadProfile() {
   if (state.viewingProfileId) {
     const profile = await api(`/api/users/${encodeURIComponent(state.viewingProfileId)}/profile`);
     state.viewedProfile = profile; state.currentUserProfile = profile.user;
-    state.profilePosts = profile.posts || []; state.profileTracks = profile.tracks || []; state.profileClips = profile.clips || [];
+    state.profilePosts = profile.posts || [];
     document.title = `${profile.user.fullName} — ПУЛЬС`; renderProfile(); return;
   }
   state.viewedProfile = null;
   state.currentUserProfile = (await api('/api/session')).user;
   state.profilePosts = await loadPosts(true);
-  const [{ tracks }, { clips }] = await Promise.all([api('/api/tracks'), api('/api/clips')]);
-  state.profileTracks = (tracks || []).filter((track) => track.ownerId === state.user.id);
-  state.profileClips = (clips || []).filter((clip) => clip.author.id === state.user.id);
   renderProfile();
 }
 function renderProfile() {
@@ -1811,9 +1880,9 @@ function renderProfile() {
     buttons.querySelectorAll('[data-action="open-peer"],[data-action="send-friend-request"],[data-action="block-profile"]').forEach((button) => { button.dataset.id = profile.id; });
   }
   append(main, identity, buttons); hero.append(cover, main);
-  const contentPosts = state.profilePosts || []; const profileTracks = state.profileTracks || []; const profileClips = state.profileClips || [];
+  const contentPosts = state.profilePosts || [];
   const details = el('div', 'profile-details');
-  const stats = [[isOwn ? 'Диалоги' : 'Друзья', isOwn ? String(state.chatList.length) : (profile.friendshipStatus === 'accepted' ? 'Вы друзья' : 'Пульс')], ['Публикации', String(contentPosts.length)], ['Треки', String(profileTracks.length)]];
+  const stats = [[isOwn ? 'Диалоги' : 'Друзья', isOwn ? String(state.chatList.length) : (profile.friendshipStatus === 'accepted' ? 'Вы друзья' : 'Пульс')], ['Публикации', String(contentPosts.length)]];
   for (const [label, value] of stats) { const stat = el('div', 'profile-stat'); append(stat, el('strong', '', value), label); details.append(stat); }
   const columns = el('div', 'profile-columns');
   const about = el('section', 'glass-card profile-panel profile-about');
@@ -1834,38 +1903,9 @@ function renderProfile() {
   if (isOwn) heading.append(actionButton('Новая запись', 'new-post', 'plus', 'secondary-button'));
   const postList = el('div', 'post-list'); postList.dataset.role = 'profile-post-list'; append(posts, heading, postList);
   append(columns, about, posts); append(hero, details);
-  const mediaSections = [];
-  if (profileTracks.length) mediaSections.push(renderProfileTracks(profileTracks));
-  if (profileClips.length) mediaSections.push(renderProfileClips(profileClips));
-  container.replaceChildren(hero, columns, ...mediaSections); renderPostList(postList, contentPosts);
+  container.replaceChildren(hero, columns); renderPostList(postList, contentPosts);
 }
-function renderProfileTracks(tracks) {
-  const section = el('section', 'glass-card profile-media-panel'); const heading = el('h2', '', 'Музыка'); section.append(heading);
-  for (const track of tracks) {
-    const row = el('div', 'profile-track-row'); row.dataset.trackId = track.id;
-    const copy = el('span', 'profile-track-copy'); append(copy, el('strong', '', track.title), el('small', '', track.artist || track.ownerName || ''));
-    const playing = state.playingTrack?.id === track.id && state.audio && !state.audio.paused;
-    const play = iconButton('play-profile-track', playing ? 'pause' : 'play', `${playing ? 'Пауза' : 'Воспроизвести'}: ${track.title}`, 'icon-only'); play.dataset.id = track.id;
-    const label = track.favorite ? 'Убрать из избранного' : 'В избранное';
-    const favorite = iconButton('favorite-track', 'pulse', label, 'icon-only favorite-track'); favorite.dataset.id = track.id; favorite.classList.toggle('active', Boolean(track.favorite)); favorite.setAttribute('aria-pressed', String(Boolean(track.favorite)));
-    append(row, svgIcon('music', 16), copy, play, favorite); section.append(row);
-  }
-  return section;
-}
-function renderProfileClips(clips) {
-  const section = el('section', 'glass-card profile-media-panel'); section.append(el('h2', '', 'Клипы'));
-  const grid = el('div', 'profile-clips-grid');
-  for (const clip of clips) {
-    const item = el('article', 'profile-clip-item'); item.dataset.clipId = clip.id;
-    const video = el('video'); video.controls = true; video.playsInline = true; video.preload = 'metadata'; video.src = safeMedia(clip.mediaUrl);
-    const caption = el('p', '', clip.caption || 'Без описания');
-    const like = el('button', `post-like profile-clip-like ${clip.liked ? 'liked' : ''}`); like.type = 'button'; like.dataset.action = 'like-clip'; like.dataset.id = clip.id; like.setAttribute('aria-pressed', String(Boolean(clip.liked)));
-    append(like, svgIcon('pulse', 16), el('span', '', String(clip.likes || 0)));
-    const controls = el('div', 'post-controls profile-clip-controls'); controls.append(like);
-    append(item, video, caption, controls); grid.append(item);
-  }
-  section.append(grid); return section;
-}
+
 function openProfileAvatar() {
   const profile = state.currentUserProfile || state.user; if (!profile?.avatarUrl) return;
   const { body } = createModal(profile.fullName, `@${profile.username}`); const image = el('img', 'profile-avatar-large'); image.src = safeMedia(profile.avatarUrl); image.alt = `Аватар ${profile.fullName}`; body.append(image);
@@ -2077,7 +2117,7 @@ async function deleteAccount(form) {
   closeModal(); disposePostDrafts();
   for (const draft of [state.trackDraft, state.clipDraft, state.profileAvatarDraft]) disposeDraft(draft);
   revokeUrls();
-  Object.assign(state, { user: null, privateKey: null, keyBackup: null, currentPeer: null, currentUserProfile: null, viewingProfileId: null, viewedProfile: null, chatSearch: '', globalSearchResults: null, globalSearchQuery: '', globalSearchLoadingQuery: '', settings: null, blockedUsers: [], sessions: [], postDraft: null, postDrafts: { photos: [], music: null, video: null, file: null }, trackDraft: null, clipDraft: null, profileAvatarDraft: null, posts: [], profilePosts: [], profileTracks: [], profileClips: [], tracks: [], clips: [] });
+  Object.assign(state, { user: null, privateKey: null, keyBackup: null, currentPeer: null, currentUserProfile: null, viewingProfileId: null, viewedProfile: null, chatSearch: '', globalSearchResults: null, globalSearchQuery: '', globalSearchLoadingQuery: '', settings: null, blockedUsers: [], sessions: [], friendsLoaded: false, friendDataPromise: null, musicFilter: 'mine', clipsFilter: 'mine', friends: [], incomingRequests: [], postDraft: null, postDrafts: { photos: [], music: null, video: null, file: null }, trackDraft: null, clipDraft: null, profileAvatarDraft: null, posts: [], profilePosts: [], tracks: [], clips: [] });
   applyUserSettings(null); document.querySelector('.modal-root')?.replaceChildren(); showAuth({ mode: 'login', hasAccounts: true });
 }
 
@@ -2215,6 +2255,14 @@ root.addEventListener('click', async (event) => {
     else if (action === 'set-feed-filter') {
       setFeedFilterState(target.dataset.filter); await loadPosts(false);
     }
+    else if (action === 'set-music-filter') {
+      if (MUSIC_FILTERS.some(([key]) => key === target.dataset.filter)) state.musicFilter = target.dataset.filter;
+      renderTracks();
+    }
+    else if (action === 'set-clips-filter') {
+      if (CLIP_FILTERS.some(([key]) => key === target.dataset.filter)) state.clipsFilter = target.dataset.filter;
+      renderClips();
+    }
     else if (action === 'new-post') openPostModal();
     else if (action === 'choose-post-image') document.querySelector('[data-role="post-photos"]')?.click();
     else if (action === 'choose-post-music') document.querySelector('[data-role="post-music"]')?.click();
@@ -2278,8 +2326,8 @@ root.addEventListener('click', async (event) => {
     else if (action === 'share-post') { const post = activePosts().find((item) => item.id === target.dataset.id); if (post) openShareModal(post); }
     else if (action === 'share-to-peer') { const post = state.modal?.post; const peerId = target.dataset.id; closeModal(); switchPage('chats'); await openConversation(peerId); if (post) await sendChatMessage(`Поделился записью: ${post.content || 'посмотрите фото в ленте'}`); }
     else if (action === 'choose-track') document.querySelector('[data-role="track-file"]')?.click();
-    else if (action === 'play-track' || action === 'play-profile-track') {
-      const track = [...state.tracks, ...state.profileTracks].find((item) => item.id === target.dataset.id);
+    else if (action === 'play-track') {
+      const track = state.tracks.find((item) => item.id === target.dataset.id);
       if (track) { if (state.playingTrack?.id === track.id && state.audio && !state.audio.paused) state.audio.pause(); else playTrack(track); }
     }
     else if (action === 'toggle-play') togglePlayer();
@@ -2440,10 +2488,14 @@ async function openGlobalSearchResult(kind, id) {
   if (kind === 'posts') { await focusFeedPost(id); return; }
   if (kind === 'music') {
     switchPage('music', false); await refreshPage('music');
+    const track = state.tracks.find((item) => item.id === id);
+    if (track) { state.musicFilter = mediaOwnerGroup(track.ownerId); renderTracks(); }
     highlightSearchResult([...document.querySelectorAll('.track-row[data-track-id]')].find((row) => row.dataset.trackId === id)); return;
   }
   if (kind === 'clips') {
     switchPage('clips', false); await refreshPage('clips');
+    const clip = state.clips.find((item) => item.id === id);
+    if (clip) { state.clipsFilter = mediaOwnerGroup(clip.author.id); renderClips(); }
     highlightSearchResult([...document.querySelectorAll('.clip-card[data-clip-id]')].find((card) => card.dataset.clipId === id));
   }
 }
@@ -2471,7 +2523,7 @@ async function submitClipComment(form) {
 }
 async function toggleClipLike(clipId) {
   const result = await api(`/api/clips/${encodeURIComponent(clipId)}/like`, { method: 'POST', body: {} });
-  for (const clip of [...state.clips, ...state.profileClips]) if (clip.id === clipId) { clip.liked = result.liked; clip.likes = result.likes; }
+  for (const clip of state.clips) if (clip.id === clipId) { clip.liked = result.liked; clip.likes = result.likes; }
   for (const button of document.querySelectorAll('[data-action="like-clip"]')) {
     if (button.dataset.id !== clipId) continue;
     button.classList.toggle('liked', Boolean(result.liked)); button.setAttribute('aria-pressed', String(Boolean(result.liked)));
@@ -2572,7 +2624,7 @@ async function logout() {
   revokeUrls(); state.peopleLoadToken++;
   Object.assign(state, {
     user: null, privateKey: null, keyBackup: null, currentPeer: null, currentUserProfile: null, viewingProfileId: null, viewedProfile: null,
-    chatSearch: '', chatList: [], users: [], friends: [], incomingRequests: [], usersQuery: '', posts: [], profilePosts: [], profileTracks: [], profileClips: [], tracks: [], clips: [], activeMessages: [], pendingMessageIds: new Set(),
+    chatSearch: '', chatList: [], users: [], friends: [], friendsLoaded: false, friendDataPromise: null, incomingRequests: [], usersQuery: '', posts: [], profilePosts: [], tracks: [], clips: [], musicFilter: 'mine', clipsFilter: 'mine', activeMessages: [], pendingMessageIds: new Set(),
     globalSearchResults: null, globalSearchQuery: '', globalSearchLoadingQuery: '',
     settings: null, blockedUsers: [], sessions: [],
     postDraft: null, postDrafts: { photos: [], music: null, video: null, file: null }, trackDraft: null, clipDraft: null, profileAvatarDraft: null, typingPeerId: null, friendsFinderOpen: false,
@@ -2584,7 +2636,7 @@ async function logout() {
 async function openNotificationModal() {
   try { await loadIncomingRequests(); } catch (error) { toast(error.message || 'Не удалось загрузить уведомления.'); }
   const count = state.incomingRequests.length;
-  const { body } = createModal('Уведомления', count ? `${count} входящих заявок в друзья.` : 'Новых уведомлений пока нет. Когда появится активность, вы увидите её здесь.');
+  const { modal, body } = createModal('Уведомления', count ? `${incomingFriendRequestCountLabel(count)}.` : 'Новых уведомлений пока нет. Когда появится активность, вы увидите её здесь.'); modal.classList.add('notifications-modal');
   const list = el('div', 'incoming-request-list'); list.dataset.role = 'notification-requests'; body.append(list);
   if (count) body.append(actionButton('Открыть все заявки', 'view-incoming-requests', 'users', 'secondary-button'));
   state.modal.type = 'notifications'; renderNotificationRequests();

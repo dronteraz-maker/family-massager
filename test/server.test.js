@@ -313,6 +313,8 @@ test('global search covers people, posts, music and clips without leaking privat
   assert.deepEqual(search.payload.results.posts.map((post) => post.id), [publicPost.payload.post.id]);
   assert.deepEqual(search.payload.results.music.map((item) => item.id), [track.payload.track.id]);
   assert.deepEqual(search.payload.results.clips.map((item) => item.id), [clip.payload.clip.id]);
+  assert.deepEqual((await request('/api/tracks', { cookie: viewerCookie })).payload.tracks.map((item) => item.id), [track.payload.track.id], 'media filters only receive tracks visible to the viewer');
+  assert.deepEqual((await request('/api/clips', { cookie: viewerCookie })).payload.clips.map((item) => item.id), [clip.payload.clip.id], 'media filters only receive clips visible to the viewer');
   assert.deepEqual(search.payload.results.people.map((user) => user.id).includes(hidden.payload.user.id), false);
   const empty = await request('/api/search?q=not-a-match', { cookie: viewerCookie });
   assert.deepEqual(empty.payload.results, { people: [], posts: [], music: [], clips: [] });
